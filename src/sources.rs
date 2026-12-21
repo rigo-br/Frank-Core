@@ -69,7 +69,11 @@ pub struct Report {
 
 impl Report {
     fn unavailable() -> Self {
-        Self { repos: None, complete: false, alts: Vec::new() }
+        Self {
+            repos: None,
+            complete: false,
+            alts: Vec::new(),
+        }
     }
 }
 
@@ -136,15 +140,25 @@ pub fn parse_repo_file(text: &str) -> Vec<Repo> {
             continue;
         }
         if let Some(id) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            raws.push(Raw { id: id.trim().to_owned(), name: String::new(), location: String::new(), enabled: true });
+            raws.push(Raw {
+                id: id.trim().to_owned(),
+                name: String::new(),
+                location: String::new(),
+                enabled: true,
+            });
             continue;
         }
-        let (Some(current), Some((key, value))) = (raws.last_mut(), line.split_once('=')) else { continue };
+        let (Some(current), Some((key, value))) = (raws.last_mut(), line.split_once('=')) else {
+            continue;
+        };
         let value = value.trim();
         match key.trim().to_lowercase().as_str() {
             "name" => current.name = value.to_owned(),
-            // `enabled` ausente vale 1 no dnf.
-            "enabled" => current.enabled = value != "0",
+            // `enabled` ausente vale 1 no dnf; `0`, `false` e `no` desabilitam.
+            "enabled" => {
+                current.enabled =
+                    !matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+            }
             "baseurl" | "metalink" | "mirrorlist" if current.location.is_empty() => {
                 current.location = value.split_whitespace().next().unwrap_or("").to_owned();
             }
@@ -154,14 +168,33 @@ pub fn parse_repo_file(text: &str) -> Vec<Repo> {
     raws.into_iter()
         .map(|r| {
             let id = r.id.to_lowercase();
-            let trust = if id.starts_with("copr:") || r.location.contains("copr.fedorainfracloud.org") {
+            let trust = if id.starts_with("copr:")
+                || host_matches(&host_of(&r.location), &["copr.fedorainfracloud.org"])
+            {
                 Trust::External
-            } else if id == "fedora" || id.starts_with("fedora-") || id == "updates" || id.starts_with("updates-") {
+            } else if id == "fedora"
+                || id.starts_with("fedora-")
+                || id == "updates"
+                || id.starts_with("updates-")
+            {
                 Trust::Official
             } else {
                 Trust::Other
             };
-            Repo { name: if r.name.is_empty() || r.name.contains('$') { r.id.clone() } else { r.name.clone() }, location: if r.location.is_empty() { r.id } else { r.location }, trust, enabled: r.enabled }
+            Repo {
+                name: if r.name.is_empty() || r.name.contains('$') {
+                    r.id.clone()
+                } else {
+                    r.name.clone()
+                },
+                location: if r.location.is_empty() {
+                    r.id
+                } else {
+                    r.location
+                },
+                trust,
+                enabled: r.enabled,
+            }
         })
         .collect()
 }
@@ -182,29 +215,60 @@ fn scan_fedora(fs: &dyn Fs) -> Report {
     }
     let key = |r: &Repo| format!("{} {}", r.name, r.location);
     let alts = vec![
-        Alt { id: AltId::CachyOsCopr, state: alt_state(&repos, complete, |r| contains_any(&key(r), &["kernel-cachyos"])), detail: String::new() },
+        Alt {
+            id: AltId::CachyOsCopr,
+            state: alt_state(&repos, complete, |r| {
+                contains_any(&key(r), &["kernel-cachyos"])
+            }),
+            detail: String::new(),
+        },
         Alt {
             id: AltId::VanillaCopr,
-            state: alt_state(&repos, complete, |r| contains_any(&key(r), &["kernel-vanilla"]) && contains_any(&key(r), &["stable"])),
+            state: alt_state(&repos, complete, |r| {
+                contains_any(&key(r), &["kernel-vanilla"]) && contains_any(&key(r), &["stable"])
+            }),
             detail: String::new(),
         },
     ];
     sort_repos(&mut repos);
-    Report { repos: Some(repos), complete, alts }
+    Report {
+        repos: Some(repos),
+        complete,
+        alts,
+    }
 }
 
 // ------------------------------------------------------------ Debian / Ubuntu
 
-const DEBIAN_OFFICIAL_HOSTS: [&str; 6] = ["ubuntu.com", "debian.org", "linuxmint.com", "pop-os.org", "kali.org", "raspberrypi.com"];
-const DEBIAN_EXTERNAL_HOSTS: [&str; 4] = ["launchpadcontent.net", "ppa.launchpad.net", "xanmod.org", "liquorix.net"];
+const DEBIAN_OFFICIAL_HOSTS: [&str; 6] = [
+    "ubuntu.com",
+    "debian.org",
+    "linuxmint.com",
+    "pop-os.org",
+    "kali.org",
+    "raspberrypi.com",
+];
+const DEBIAN_EXTERNAL_HOSTS: [&str; 4] = [
+    "launchpadcontent.net",
+    "ppa.launchpad.net",
+    "xanmod.org",
+    "liquorix.net",
+];
 
 fn host_of(uri: &str) -> String {
     let rest = uri.split_once("://").map(|(_, r)| r).unwrap_or(uri);
-    rest.split('/').next().unwrap_or("").split('@').last().unwrap_or("").split(':').next().unwrap_or("").to_lowercase()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        return after_bracket.split(']').next().unwrap_or("").to_lowercase();
+    }
+    host_port.split(':').next().unwrap_or("").to_lowercase()
 }
 
 fn host_matches(host: &str, domains: &[&str]) -> bool {
-    domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    domains
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 fn debian_trust(uri: &str) -> Trust {
@@ -219,7 +283,12 @@ fn debian_trust(uri: &str) -> Trust {
 }
 
 fn debian_repo(uri: &str, detail: &str, enabled: bool) -> Repo {
-    Repo { name: uri.trim_end_matches('/').to_owned(), location: detail.to_owned(), trust: debian_trust(uri), enabled }
+    Repo {
+        name: uri.trim_end_matches('/').to_owned(),
+        location: detail.to_owned(),
+        trust: debian_trust(uri),
+        enabled,
+    }
 }
 
 /// Interpreta um `sources.list` / `*.list` (uma linha por repositório).
@@ -227,7 +296,8 @@ pub fn parse_apt_list(text: &str) -> Vec<Repo> {
     let mut repos = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.starts_with('#') || !line.starts_with("deb ") && !line.starts_with("deb\t") {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || (!line.starts_with("deb ") && !line.starts_with("deb\t")) {
             continue; // `deb-src` não traz kernel
         }
         let mut rest = line[3..].trim_start().to_owned();
@@ -246,34 +316,79 @@ pub fn parse_apt_list(text: &str) -> Vec<Repo> {
     repos
 }
 
-/// Interpreta um arquivo deb822 (`*.sources`): parágrafos separados por linha em branco.
+/// Interpreta um arquivo deb822 (`*.sources`): parágrafos separados por linha em branco
+/// (aceita CRLF e linhas contendo apenas espaços/tabs) e suporta continuação indentada.
 pub fn parse_apt_sources(text: &str) -> Vec<Repo> {
     let mut repos = Vec::new();
-    for paragraph in text.split("\n\n") {
-        let (mut types, mut uris, mut suites, mut comps, mut enabled) = (String::new(), String::new(), String::new(), String::new(), true);
-        for line in paragraph.lines() {
+    let mut paragraph = Vec::new();
+    let flush = |lines: &mut Vec<&str>, repos: &mut Vec<Repo>| {
+        if lines.is_empty() {
+            return;
+        }
+        let (mut types, mut uris, mut suites, mut comps, mut enabled) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+        );
+        let mut last_key = String::new();
+        for line in lines.drain(..) {
             if line.trim_start().starts_with('#') {
                 continue;
             }
-            let Some((key, value)) = line.split_once(':') else { continue };
+            if line.starts_with([' ', '\t']) && !last_key.is_empty() {
+                let cont = line.trim();
+                if !cont.is_empty() {
+                    let target = match last_key.as_str() {
+                        "types" => Some(&mut types),
+                        "uris" => Some(&mut uris),
+                        "suites" => Some(&mut suites),
+                        "components" => Some(&mut comps),
+                        _ => None,
+                    };
+                    if let Some(field) = target {
+                        if !field.is_empty() {
+                            field.push(' ');
+                        }
+                        field.push_str(cont);
+                    }
+                }
+                continue;
+            }
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let key_lower = key.trim().to_lowercase();
             let value = value.trim().to_owned();
-            match key.trim().to_lowercase().as_str() {
+            match key_lower.as_str() {
                 "types" => types = value,
                 "uris" => uris = value,
                 "suites" => suites = value,
                 "components" => comps = value,
-                "enabled" => enabled = !matches!(value.to_lowercase().as_str(), "no" | "false" | "0"),
+                "enabled" => {
+                    enabled = !matches!(value.to_lowercase().as_str(), "no" | "false" | "0")
+                }
                 _ => {}
             }
+            last_key = key_lower;
         }
         if !types.split_whitespace().any(|t| t == "deb") {
-            continue;
+            return;
         }
         let detail = format!("{suites} {comps}").trim().to_owned();
         for uri in uris.split_whitespace() {
             repos.push(debian_repo(uri, &detail, enabled));
         }
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            flush(&mut paragraph, &mut repos);
+        } else {
+            paragraph.push(line);
+        }
     }
+    flush(&mut paragraph, &mut repos);
     repos
 }
 
@@ -303,21 +418,48 @@ fn scan_debian(fs: &dyn Fs, debian_proper: bool) -> Report {
     if debian_proper {
         alts.push(Alt {
             id: AltId::Backports,
-            state: alt_state(&repos, complete, |r| host_matches(&host_of(&r.name), &["debian.org"]) && r.location.contains("-backports")),
+            state: alt_state(&repos, complete, |r| {
+                host_matches(&host_of(&r.name), &["debian.org"])
+                    && r.location.contains("-backports")
+            }),
             detail: String::new(),
         });
     }
     alts.extend(vec![
-        Alt { id: AltId::XanMod, state: alt_state(&repos, complete, |r| host_matches(&host_of(&r.name), &["xanmod.org"])), detail: String::new() },
-        Alt { id: AltId::Liquorix, state: alt_state(&repos, complete, |r| host_matches(&host_of(&r.name), &["liquorix.net"])), detail: String::new() },
+        Alt {
+            id: AltId::XanMod,
+            state: alt_state(&repos, complete, |r| {
+                host_matches(&host_of(&r.name), &["xanmod.org"])
+            }),
+            detail: String::new(),
+        },
+        Alt {
+            id: AltId::Liquorix,
+            state: alt_state(&repos, complete, |r| {
+                host_matches(&host_of(&r.name), &["liquorix.net"])
+            }),
+            detail: String::new(),
+        },
     ]);
     sort_repos(&mut repos);
-    Report { repos: Some(repos), complete, alts }
+    Report {
+        repos: Some(repos),
+        complete,
+        alts,
+    }
 }
 
 // ------------------------------------------------------------ Arch
 
-const ARCH_OFFICIAL: [&str; 7] = ["core", "extra", "multilib", "core-testing", "extra-testing", "multilib-testing", "testing"];
+const ARCH_OFFICIAL: [&str; 7] = [
+    "core",
+    "extra",
+    "multilib",
+    "core-testing",
+    "extra-testing",
+    "multilib-testing",
+    "testing",
+];
 const AUR_HELPERS: [&str; 5] = ["yay", "paru", "trizen", "pikaur", "aura"];
 
 /// Interpreta o `pacman.conf`: cada seção (exceto `[options]`) é um repositório habilitado.
@@ -331,14 +473,30 @@ pub fn parse_pacman_conf(text: &str) -> Vec<Repo> {
         if let Some(id) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             let id = id.trim();
             if id.eq_ignore_ascii_case("options") {
-                repos.push(Repo { name: String::new(), location: String::new(), trust: Trust::Other, enabled: false });
+                repos.push(Repo {
+                    name: String::new(),
+                    location: String::new(),
+                    trust: Trust::Other,
+                    enabled: false,
+                });
                 continue;
             }
-            let trust = if ARCH_OFFICIAL.contains(&id) { Trust::Official } else { Trust::Other };
-            repos.push(Repo { name: id.to_owned(), location: String::new(), trust, enabled: true });
+            let trust = if ARCH_OFFICIAL.contains(&id) {
+                Trust::Official
+            } else {
+                Trust::Other
+            };
+            repos.push(Repo {
+                name: id.to_owned(),
+                location: String::new(),
+                trust,
+                enabled: true,
+            });
             continue;
         }
-        let (Some(current), Some((key, value))) = (repos.last_mut(), line.split_once('=')) else { continue };
+        let (Some(current), Some((key, value))) = (repos.last_mut(), line.split_once('=')) else {
+            continue;
+        };
         if current.name.is_empty() {
             continue; // dentro de [options]
         }
@@ -358,21 +516,47 @@ fn scan_arch(fs: &dyn Fs, has_binary: &dyn Fn(&str) -> bool) -> Report {
         return Report {
             repos: None,
             complete: false,
-            alts: vec![Alt { id: AltId::ArchZen, state: State::NotVerified, detail: String::new() }, aur_alt(has_binary)],
+            alts: vec![
+                Alt {
+                    id: AltId::ArchZen,
+                    state: State::NotVerified,
+                    detail: String::new(),
+                },
+                aur_alt(has_binary),
+            ],
         };
     };
     let repos = parse_pacman_conf(&text);
     // linux-zen vem do repositório oficial [extra]; sem ele não há de onde instalar.
     let zen = alt_state(&repos, true, |r| r.name == "extra");
-    Report { alts: vec![Alt { id: AltId::ArchZen, state: zen, detail: String::new() }, aur_alt(has_binary)], repos: Some(repos), complete: true }
+    Report {
+        alts: vec![
+            Alt {
+                id: AltId::ArchZen,
+                state: zen,
+                detail: String::new(),
+            },
+            aur_alt(has_binary),
+        ],
+        repos: Some(repos),
+        complete: true,
+    }
 }
 
 /// O AUR não é um repositório do pacman (pacotes são compilados localmente), então só dá para
 /// saber se existe um auxiliar instalado — e é só isso que é afirmado.
 fn aur_alt(has_binary: &dyn Fn(&str) -> bool) -> Alt {
     match AUR_HELPERS.iter().find(|h| has_binary(h)) {
-        Some(helper) => Alt { id: AltId::Aur, state: State::Active, detail: (*helper).to_owned() },
-        None => Alt { id: AltId::Aur, state: State::NotDetected, detail: String::new() },
+        Some(helper) => Alt {
+            id: AltId::Aur,
+            state: State::Active,
+            detail: (*helper).to_owned(),
+        },
+        None => Alt {
+            id: AltId::Aur,
+            state: State::NotDetected,
+            detail: String::new(),
+        },
     }
 }
 
@@ -384,7 +568,12 @@ pub fn scan(backend: Backend, fs: &dyn Fs, has_binary: &dyn Fn(&str) -> bool) ->
 }
 
 /// `debian_proper`: é o Debian estável (e não o Ubuntu ou derivada), então o backports conta como fonte.
-pub fn scan_for(backend: Backend, fs: &dyn Fs, has_binary: &dyn Fn(&str) -> bool, debian_proper: bool) -> Report {
+pub fn scan_for(
+    backend: Backend,
+    fs: &dyn Fs,
+    has_binary: &dyn Fn(&str) -> bool,
+    debian_proper: bool,
+) -> Report {
     match backend {
         Backend::Fedora => scan_fedora(fs),
         Backend::Debian => scan_debian(fs, debian_proper),
@@ -408,7 +597,12 @@ mod tests {
     const VANILLA_COPR: &str = "[copr:copr.fedorainfracloud.org:group_kernel-vanilla:stable]\nname=Copr repo for stable owned by @kernel-vanilla\nbaseurl=https://download.copr.fedorainfracloud.org/results/@kernel-vanilla/stable/fedora-$releasever-$basearch/\nenabled=1\n";
 
     fn state_of(report: &Report, id: AltId) -> State {
-        report.alts.iter().find(|a| a.id == id).map(|a| a.state).expect("alternativa")
+        report
+            .alts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.state)
+            .expect("alternativa")
     }
 
     // ---- Fedora
@@ -417,10 +611,16 @@ mod tests {
     fn fedora_repositorios_oficiais_e_desabilitados() {
         let repos = parse_repo_file(FEDORA_MAIN);
         assert_eq!(repos.len(), 3);
-        assert!(repos.iter().find(|r| r.name == "fedora-debuginfo" || r.location == "fedora-debuginfo").map(|r| !r.enabled).unwrap());
+        assert!(repos
+            .iter()
+            .find(|r| r.name == "fedora-debuginfo" || r.location == "fedora-debuginfo")
+            .map(|r| !r.enabled)
+            .unwrap());
         assert!(repos.iter().all(|r| r.trust == Trust::Official));
         assert_eq!(repos[0].enabled, true);
-        assert!(repos[0].location.starts_with("https://mirrors.fedoraproject.org"));
+        assert!(repos[0]
+            .location
+            .starts_with("https://mirrors.fedoraproject.org"));
     }
 
     #[test]
@@ -428,8 +628,16 @@ mod tests {
         let fs = FakeFs::default()
             .with("/etc/yum.repos.d/_copr:a.repo", CACHY_COPR)
             .with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN)
-            .with("/etc/yum.repos.d/rpmfusion.repo", "[rpmfusion-free]\nname=RPM Fusion\nbaseurl=http://rpmfusion/\n");
-        let trusts: Vec<Trust> = scan(Backend::Fedora, &fs, &no_binaries).repos.unwrap().iter().map(|r| r.trust).collect();
+            .with(
+                "/etc/yum.repos.d/rpmfusion.repo",
+                "[rpmfusion-free]\nname=RPM Fusion\nbaseurl=http://rpmfusion/\n",
+            );
+        let trusts: Vec<Trust> = scan(Backend::Fedora, &fs, &no_binaries)
+            .repos
+            .unwrap()
+            .iter()
+            .map(|r| r.trust)
+            .collect();
         let first_other = trusts.iter().position(|t| *t == Trust::Other).unwrap();
         let first_external = trusts.iter().position(|t| *t == Trust::External).unwrap();
         assert!(trusts[..first_other].iter().all(|t| *t == Trust::Official));
@@ -452,8 +660,14 @@ mod tests {
     fn fedora_detecta_os_dois_coprs_ativos() {
         let fs = FakeFs::default()
             .with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN)
-            .with("/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:bieszczaders:kernel-cachyos.repo", CACHY_COPR)
-            .with("/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_kernel-vanilla:stable.repo", VANILLA_COPR);
+            .with(
+                "/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:bieszczaders:kernel-cachyos.repo",
+                CACHY_COPR,
+            )
+            .with(
+                "/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_kernel-vanilla:stable.repo",
+                VANILLA_COPR,
+            );
         let r = scan(Backend::Fedora, &fs, &no_binaries);
         assert_eq!(state_of(&r, AltId::CachyOsCopr), State::Active);
         assert_eq!(state_of(&r, AltId::VanillaCopr), State::Active);
@@ -465,20 +679,37 @@ mod tests {
         let fs = FakeFs::default().with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN);
         let r = scan(Backend::Fedora, &fs, &no_binaries);
         assert_eq!(state_of(&r, AltId::CachyOsCopr), State::NotDetected);
-        let fs = fs.with("/etc/yum.repos.d/cachy.repo", &CACHY_COPR.replace("enabled=1", "enabled=0"));
-        assert_eq!(state_of(&scan(Backend::Fedora, &fs, &no_binaries), AltId::CachyOsCopr), State::Disabled);
+        let fs = fs.with(
+            "/etc/yum.repos.d/cachy.repo",
+            &CACHY_COPR.replace("enabled=1", "enabled=0"),
+        );
+        assert_eq!(
+            state_of(
+                &scan(Backend::Fedora, &fs, &no_binaries),
+                AltId::CachyOsCopr
+            ),
+            State::Disabled
+        );
     }
 
     #[test]
     fn fedora_vanilla_mainline_nao_conta_como_stable() {
         let mainline = VANILLA_COPR.replace("stable", "mainline");
         let fs = FakeFs::default().with("/etc/yum.repos.d/v.repo", &mainline);
-        assert_eq!(state_of(&scan(Backend::Fedora, &fs, &no_binaries), AltId::VanillaCopr), State::NotDetected);
+        assert_eq!(
+            state_of(
+                &scan(Backend::Fedora, &fs, &no_binaries),
+                AltId::VanillaCopr
+            ),
+            State::NotDetected
+        );
     }
 
     #[test]
     fn fedora_arquivo_ilegivel_vira_nao_verificado_e_nunca_ativo() {
-        let fs = FakeFs::default().with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN).with_unreadable("/etc/yum.repos.d/outro.repo");
+        let fs = FakeFs::default()
+            .with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN)
+            .with_unreadable("/etc/yum.repos.d/outro.repo");
         let r = scan(Backend::Fedora, &fs, &no_binaries);
         assert!(!r.complete);
         assert_eq!(state_of(&r, AltId::CachyOsCopr), State::NotVerified);
@@ -487,7 +718,10 @@ mod tests {
 
     #[test]
     fn fedora_sem_diretorio_de_repositorios_nao_afirma_nada() {
-        assert_eq!(scan(Backend::Fedora, &FakeFs::default(), &no_binaries).repos, None);
+        assert_eq!(
+            scan(Backend::Fedora, &FakeFs::default(), &no_binaries).repos,
+            None
+        );
     }
 
     // ---- Debian / Ubuntu
@@ -518,12 +752,24 @@ mod tests {
     #[test]
     fn apt_host_e_comparado_por_dominio_e_nao_por_substring() {
         assert_eq!(debian_trust("http://deb.xanmod.org"), Trust::External);
-        assert_eq!(debian_trust("https://ppa.launchpadcontent.net/user/ppa/ubuntu"), Trust::External);
-        assert_eq!(debian_trust("http://archive.ubuntu.com/ubuntu"), Trust::Official);
+        assert_eq!(
+            debian_trust("https://ppa.launchpadcontent.net/user/ppa/ubuntu"),
+            Trust::External
+        );
+        assert_eq!(
+            debian_trust("http://archive.ubuntu.com/ubuntu"),
+            Trust::Official
+        );
         // um site que só CONTÉM o nome não é o domínio oficial
-        assert_eq!(debian_trust("http://ubuntu.com.evil.example/ubuntu"), Trust::Other);
+        assert_eq!(
+            debian_trust("http://ubuntu.com.evil.example/ubuntu"),
+            Trust::Other
+        );
         assert_eq!(debian_trust("http://mirror.ufpr.br/debian"), Trust::Other);
-        assert_eq!(host_of("https://user:senha@host.exemplo:8080/path"), "host.exemplo");
+        assert_eq!(
+            host_of("https://user:senha@host.exemplo:8080/path"),
+            "host.exemplo"
+        );
     }
 
     #[test]
@@ -539,14 +785,22 @@ mod tests {
 
     #[test]
     fn debian_arquivo_ilegivel_nao_afirma_que_o_liquorix_esta_ausente() {
-        let fs = FakeFs::default().with("/etc/apt/sources.list", "deb http://deb.debian.org/debian trixie main\n").with_unreadable("/etc/apt/sources.list.d/liquorix.list");
+        let fs = FakeFs::default()
+            .with(
+                "/etc/apt/sources.list",
+                "deb http://deb.debian.org/debian trixie main\n",
+            )
+            .with_unreadable("/etc/apt/sources.list.d/liquorix.list");
         let r = scan(Backend::Debian, &fs, &no_binaries);
         assert_eq!(state_of(&r, AltId::Liquorix), State::NotVerified);
     }
 
     #[test]
     fn debian_sem_etc_apt_nao_afirma_nada() {
-        assert_eq!(scan(Backend::Debian, &FakeFs::default(), &no_binaries).repos, None);
+        assert_eq!(
+            scan(Backend::Debian, &FakeFs::default(), &no_binaries).repos,
+            None
+        );
     }
 
     #[test]
@@ -557,20 +811,52 @@ mod tests {
         assert_eq!(state_of(&r, AltId::Backports), State::NotDetected);
         let ativo = format!("{base}\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\n");
         let fs = FakeFs::default().with("/etc/apt/sources.list.d/debian.sources", &ativo);
-        assert_eq!(state_of(&scan_for(Backend::Debian, &fs, &no_binaries, true), AltId::Backports), State::Active);
+        assert_eq!(
+            state_of(
+                &scan_for(Backend::Debian, &fs, &no_binaries, true),
+                AltId::Backports
+            ),
+            State::Active
+        );
     }
 
     #[test]
     fn backports_so_aparece_no_debian_estavel_e_nunca_inventa_atividade() {
         let ativo = "deb http://deb.debian.org/debian trixie-backports main\n";
         let fs = FakeFs::default().with("/etc/apt/sources.list", ativo);
-        assert!(scan_for(Backend::Debian, &fs, &no_binaries, false).alts.iter().all(|a| a.id != AltId::Backports), "no Ubuntu/derivadas não aparece");
+        assert!(
+            scan_for(Backend::Debian, &fs, &no_binaries, false)
+                .alts
+                .iter()
+                .all(|a| a.id != AltId::Backports),
+            "no Ubuntu/derivadas não aparece"
+        );
         // um site que só CONTÉM o nome não conta
-        let fs = FakeFs::default().with("/etc/apt/sources.list", "deb http://debian.org.evil.example/debian trixie-backports main\n");
-        assert_eq!(state_of(&scan_for(Backend::Debian, &fs, &no_binaries, true), AltId::Backports), State::NotDetected);
+        let fs = FakeFs::default().with(
+            "/etc/apt/sources.list",
+            "deb http://debian.org.evil.example/debian trixie-backports main\n",
+        );
+        assert_eq!(
+            state_of(
+                &scan_for(Backend::Debian, &fs, &no_binaries, true),
+                AltId::Backports
+            ),
+            State::NotDetected
+        );
         // arquivo ilegível: não verificado
-        let fs = FakeFs::default().with_unreadable("/etc/apt/sources.list.d/x.list").with("/etc/apt/sources.list", "deb http://deb.debian.org/debian trixie main\n");
-        assert_eq!(state_of(&scan_for(Backend::Debian, &fs, &no_binaries, true), AltId::Backports), State::NotVerified);
+        let fs = FakeFs::default()
+            .with_unreadable("/etc/apt/sources.list.d/x.list")
+            .with(
+                "/etc/apt/sources.list",
+                "deb http://deb.debian.org/debian trixie main\n",
+            );
+        assert_eq!(
+            state_of(
+                &scan_for(Backend::Debian, &fs, &no_binaries, true),
+                AltId::Backports
+            ),
+            State::NotVerified
+        );
     }
 
     // ---- Arch
@@ -601,7 +887,10 @@ mod tests {
     #[test]
     fn arch_sem_extra_zen_nao_detectado() {
         let fs = FakeFs::default().with("/etc/pacman.conf", "[core]\nInclude = x\n");
-        assert_eq!(state_of(&scan(Backend::Arch, &fs, &no_binaries), AltId::ArchZen), State::NotDetected);
+        assert_eq!(
+            state_of(&scan(Backend::Arch, &fs, &no_binaries), AltId::ArchZen),
+            State::NotDetected
+        );
     }
 
     #[test]
@@ -617,14 +906,29 @@ mod tests {
     #[test]
     fn imutavel_e_desconhecida_nao_listam_nada() {
         for backend in [Backend::Atomic, Backend::Unknown] {
-            let r = scan(backend, &FakeFs::default().with("/etc/pacman.conf", PACMAN_CONF), &no_binaries);
+            let r = scan(
+                backend,
+                &FakeFs::default().with("/etc/pacman.conf", PACMAN_CONF),
+                &no_binaries,
+            );
             assert_eq!(r, Report::unavailable());
         }
     }
 
     #[test]
     fn lixo_nunca_causa_panico() {
-        let lixo = ["", "[", "]", "[]\n=\n", "Types:\n\n\n", "deb\n", "deb [\n", "deb [x] \n", "\u{0}\n[a]\nb", "Enabled: no\n\nURIs:"];
+        let lixo = [
+            "",
+            "[",
+            "]",
+            "[]\n=\n",
+            "Types:\n\n\n",
+            "deb\n",
+            "deb [\n",
+            "deb [x] \n",
+            "\u{0}\n[a]\nb",
+            "Enabled: no\n\nURIs:",
+        ];
         for t in lixo {
             let _ = parse_repo_file(t);
             let _ = parse_apt_list(t);
@@ -632,5 +936,46 @@ mod tests {
             let _ = parse_pacman_conf(t);
             let _ = host_of(t);
         }
+    }
+
+    #[test]
+    fn fedora_copr_por_dominio_e_enabled_textual() {
+        let fake = "[outro]\nname=Outro\nbaseurl=https://evil.example/?ref=copr.fedorainfracloud.org\nenabled=false\n";
+        let repos = parse_repo_file(fake);
+        assert_eq!(repos[0].trust, Trust::Other);
+        assert!(!repos[0].enabled);
+
+        let copr = "[custom]\nname=Custom\nbaseurl=https://download.copr.fedorainfracloud.org/results/a/b/\nenabled=no\n";
+        let repos = parse_repo_file(copr);
+        assert_eq!(repos[0].trust, Trust::External);
+        assert!(!repos[0].enabled);
+    }
+
+    #[test]
+    fn host_of_trata_query_fragment_e_ipv6() {
+        assert_eq!(host_of("https://deb.debian.org?foo=bar"), "deb.debian.org");
+        assert_eq!(host_of("https://deb.debian.org#top"), "deb.debian.org");
+        assert_eq!(host_of("http://[::1]:8080/repo"), "::1");
+    }
+
+    #[test]
+    fn apt_list_ignora_comentario_inline() {
+        let repos =
+            parse_apt_list("deb http://deb.debian.org/debian trixie main # trixie-backports\n");
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].location, "trixie main");
+    }
+
+    #[test]
+    fn apt_sources_aceita_crlf_linha_com_espacos_e_continuacao() {
+        let raw = "Types: deb\r\nURIs:\r\n http://deb.debian.org/debian\r\nSuites: trixie\r\nComponents: main\r\n   \r\nTypes: deb\r\nURIs: http://deb.xanmod.org\r\nSuites: releases\r\nComponents: main\r\nEnabled: no\r\n";
+        let repos = parse_apt_sources(raw);
+        assert_eq!(repos.len(), 2);
+        assert!(
+            repos[0].enabled,
+            "primeira stanza não pode ser desabilitada pela segunda"
+        );
+        assert_eq!(repos[0].name, "http://deb.debian.org/debian");
+        assert!(!repos[1].enabled);
     }
 }

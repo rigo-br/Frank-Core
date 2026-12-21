@@ -14,9 +14,10 @@
       alternativos.
     </p>
     <p>
-      A remoção de um kernel segue regras de segurança rígidas: nunca remove o
-      kernel em execução, nem o kernel padrão do bootloader, e sempre mantém pelo
-      menos dois kernels instalados.
+      A remoção normal verifica o kernel em execução, o padrão do bootloader,
+      os kernels de reserva e os metapacotes. Quando uma verificação bloqueia a
+      operação, o administrador pode optar por uma remoção forçada após aviso e
+      confirmação explícita, assumindo os riscos correspondentes.
     </p>
     <p>
       Funciona em Fedora, Debian/Ubuntu e Arch (e derivadas). Em sistemas
@@ -36,6 +37,26 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="27.1.6" date="2026-12-21">
+      <description>
+        <p>Classifica bloqueios de segurança por tipo, corrige a apresentação da remoção forçada e alinha a documentação à política de decisão do administrador.</p>
+      </description>
+    </release>
+    <release version="27.1.5" date="2026-12-21">
+      <description>
+        <p>Explica bloqueios de remoção de kernels e oferece uma exceção explícita, com confirmação destrutiva, quando o usuário decide assumir o risco.</p>
+      </description>
+    </release>
+    <release version="27.1.4" date="2026-12-21">
+      <description>
+        <p>Endurece a verificação do kernel padrão e dos metapacotes antes de permitir a remoção de kernels; falhas de consulta agora bloqueiam operações destrutivas.</p>
+      </description>
+    </release>
+    <release version="27.1.3" date="2026-12-21">
+      <description>
+        <p>Correções de suporte a Debian, Fedora, Ubuntu, Linux Mint e Arch, rollback do chaveiro GPG, parsers mais robustos e melhorias nas dependências de build para Linux Mint.</p>
+      </description>
+    </release>
     <release version="27.1.2" date="2026-12-03">
       <description>
         <p>A aba Instalar um kernel passa a esconder os kernels que já estão instalados.</p>

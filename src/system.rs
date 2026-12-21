@@ -5,12 +5,15 @@
 
 use crate::distro::{binary_in_path, Backend, Distro};
 use crate::i18n::{tr, trf};
-use crate::logic::{self, Capabilities, CommandResult, DefaultRead, ExtraId, Fs, KernelEntry, RemovalVerdict};
+use crate::logic::{
+    self, Capabilities, CommandResult, DefaultRead, ExtraId, Fs, KernelEntry, RemovalVerdict,
+};
 use crate::scripts;
+use std::fmt::Display;
 use std::fs;
-use std::path::PathBuf;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -41,9 +44,14 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 fn new_marker(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut bytes = [0u8; 16];
-    let random_ok = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
+    let random_ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
     if !random_ok {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
         let count = COUNTER.fetch_add(1, Ordering::SeqCst) as u128;
         bytes = (nanos ^ (count << 64) ^ u128::from(std::process::id())).to_le_bytes();
     }
@@ -61,7 +69,11 @@ fn kill_group(pid: u32) {
     // O grupo foi criado com `process_group(0)`, então pgid == pid. Se o alvo for
     // root, o kill de usuário comum falha — é por isso que o prazo real é
     // aplicado dentro da sessão pelo `timeout`; isto é só o melhor esforço.
-    let _ = Command::new("kill").arg("-KILL").arg("--").arg(format!("-{pid}")).status();
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg("--")
+        .arg(format!("-{pid}"))
+        .status();
 }
 
 /// Se há `pkexec` no PATH.
@@ -77,7 +89,9 @@ pub struct RealFs {
 
 impl RealFs {
     pub fn new() -> Self {
-        Self { root: std::env::var_os("FRANK_CORE_FS_ROOT").map(PathBuf::from) }
+        Self {
+            root: std::env::var_os("FRANK_CORE_FS_ROOT").map(PathBuf::from),
+        }
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -90,17 +104,27 @@ impl RealFs {
 
 impl Fs for RealFs {
     fn read(&self, path: &str) -> Option<String> {
-        fs::read(self.path(path)).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+        fs::read(self.path(path))
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     }
     fn is_file(&self, path: &str) -> bool {
-        fs::metadata(self.path(path)).map(|m| m.is_file()).unwrap_or(false)
+        fs::metadata(self.path(path))
+            .map(|m| m.is_file())
+            .unwrap_or(false)
     }
     fn is_dir(&self, path: &str) -> bool {
-        fs::metadata(self.path(path)).map(|m| m.is_dir()).unwrap_or(false)
+        fs::metadata(self.path(path))
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
     }
     fn list(&self, dir: &str) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(self.path(dir))
-            .map(|rd| rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).collect())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
             .unwrap_or_default();
         names.sort();
         names
@@ -145,12 +169,18 @@ struct SessionInner {
 
 impl RootSession {
     pub fn new() -> Self {
-        let argv = ["pkexec", "bash", "--noprofile", "--norc"].map(String::from).to_vec();
+        let argv = ["pkexec", "bash", "--noprofile", "--norc"]
+            .map(String::from)
+            .to_vec();
         Self::with_argv(argv)
     }
 
     fn with_argv(argv: Vec<String>) -> Self {
-        Self { inner: Arc::new(Mutex::new(None)), pid: Arc::new(AtomicU32::new(0)), argv }
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            pid: Arc::new(AtomicU32::new(0)),
+            argv,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<SessionInner>> {
@@ -170,7 +200,12 @@ impl RootSession {
             // inteira, não só o bash.
             .process_group(0)
             .spawn()
-            .map_err(|e| CommandResult::new(126, trf("Could not start the privileged session (pkexec): %s", &[&e])))?;
+            .map_err(|e| {
+                CommandResult::new(
+                    126,
+                    trf("Could not start the privileged session (pkexec): %s", &[&e]),
+                )
+            })?;
         let pid = child.id();
         let stdout = child.stdout.take().expect("stdout piped");
         let mut stdin = child.stdin.take().expect("stdin piped");
@@ -191,7 +226,10 @@ impl RootSession {
                         if raw.last() == Some(&b'\n') {
                             raw.pop();
                         }
-                        if sender.send(Some(String::from_utf8_lossy(&raw).into_owned())).is_err() {
+                        if sender
+                            .send(Some(String::from_utf8_lossy(&raw).into_owned()))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -201,15 +239,28 @@ impl RootSession {
 
         let ready = new_marker("READY");
         // Junta stderr no stdout dali em diante e sinaliza que autenticou.
-        if writeln!(stdin, "exec 2>&1\necho {ready}:0").and_then(|_| stdin.flush()).is_err() {
+        if writeln!(stdin, "exec 2>&1\necho {ready}:0")
+            .and_then(|_| stdin.flush())
+            .is_err()
+        {
             Self::discard(Some(child), pid);
-            return Err(CommandResult::new(126, tr("Authentication cancelled or pkexec unavailable.")));
+            return Err(CommandResult::new(
+                126,
+                tr("Authentication cancelled or pkexec unavailable."),
+            ));
         }
-        let session = SessionInner { child, stdin, lines };
+        let session = SessionInner {
+            child,
+            stdin,
+            lines,
+        };
         let (_, status, _) = read_until(&session.lines, &ready, Instant::now() + AUTH_TIMEOUT);
         if status.is_none() {
             Self::discard(Some(session.child), pid);
-            return Err(CommandResult::new(126, tr("Authentication cancelled or expired.")));
+            return Err(CommandResult::new(
+                126,
+                tr("Authentication cancelled or expired."),
+            ));
         }
         self.pid.store(pid, Ordering::SeqCst);
         Ok(session)
@@ -248,9 +299,17 @@ impl RootSession {
         let kill_after = kill_after.max(1);
         let marker = new_marker("END");
         let command = logic::with_apt_lock_wait(command);
-        let line = format!("timeout -k {kill_after} {timeout} bash -c {} </dev/null\necho {marker}:$?\n", logic::shell_quote(&command));
+        let line = format!(
+            "timeout -k {kill_after} {timeout} bash -c {} </dev/null\necho {marker}:$?\n",
+            logic::shell_quote(&command)
+        );
         let session = guard.as_mut().expect("sessão recém-criada");
-        if session.stdin.write_all(line.as_bytes()).and_then(|_| session.stdin.flush()).is_err() {
+        if session
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| session.stdin.flush())
+            .is_err()
+        {
             // A sessão morreu (ex.: usuário cancelou a senha). Descarta e deixa a
             // próxima chamada recriar do zero.
             self.drop_session(&mut guard);
@@ -264,7 +323,10 @@ impl RootSession {
             None => {
                 self.drop_session(&mut guard);
                 lines.push(if why == "timeout" {
-                    trf("(timed out after %ss with no response — command cancelled)", &[&timeout])
+                    trf(
+                        "(timed out after %ss with no response — command cancelled)",
+                        &[&timeout],
+                    )
                 } else {
                     tr("(privileged session ended unexpectedly)")
                 });
@@ -272,7 +334,10 @@ impl RootSession {
             }
             Some(code) => {
                 if code == 124 {
-                    lines.push(trf("(timed out after %ss — command cancelled)", &[&timeout]));
+                    lines.push(trf(
+                        "(timed out after %ss — command cancelled)",
+                        &[&timeout],
+                    ));
                 }
                 CommandResult::new(code, lines.join("\n"))
             }
@@ -326,7 +391,11 @@ impl RootSession {
 /// Lê linhas até achar `marker:CÓDIGO`. Devolve (linhas, código, motivo). O
 /// marcador precisa ter a forma exata e ser o DESTE comando; texto à esquerda
 /// dele (saída sem `\n` final) é preservado.
-fn read_until(lines: &Receiver<Option<String>>, marker: &str, deadline: Instant) -> (Vec<String>, Option<i32>, &'static str) {
+fn read_until(
+    lines: &Receiver<Option<String>>,
+    marker: &str,
+    deadline: Instant,
+) -> (Vec<String>, Option<i32>, &'static str) {
     let mut out = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -337,7 +406,10 @@ fn read_until(lines: &Receiver<Option<String>>, marker: &str, deadline: Instant)
             Ok(Some(text)) => {
                 if let Some(at) = text.find(marker) {
                     let after = &text[at + marker.len()..];
-                    if let Some(code) = after.strip_prefix(':').and_then(|c| c.trim().parse::<i32>().ok()) {
+                    if let Some(code) = after
+                        .strip_prefix(':')
+                        .and_then(|c| c.trim().parse::<i32>().ok())
+                    {
                         let pre = &text[..at];
                         if !pre.is_empty() {
                             out.push(pre.to_owned());
@@ -367,9 +439,20 @@ fn run_split(program: &str, args: &[&str], timeout: Duration) -> (CommandResult,
     {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (CommandResult::new(-1, trf("Failed to start %s: command not found.", &[&program])), String::new());
+            return (
+                CommandResult::new(
+                    -1,
+                    trf("Failed to start %s: command not found.", &[&program]),
+                ),
+                String::new(),
+            );
         }
-        Err(error) => return (CommandResult::new(-1, trf("Failed to start %s: %s", &[&program, &error])), String::new()),
+        Err(error) => {
+            return (
+                CommandResult::new(-1, trf("Failed to start %s: %s", &[&program, &error])),
+                String::new(),
+            )
+        }
     };
     let pid = child.id();
     let mut stdout = child.stdout.take().expect("stdout piped");
@@ -417,7 +500,10 @@ fn run_split(program: &str, args: &[&str], timeout: Duration) -> (CommandResult,
     }
     if timed_out {
         combined.push('\n');
-        combined.push_str(&trf("(timed out after %ss — command cancelled)", &[&timeout.as_secs()]));
+        combined.push_str(&trf(
+            "(timed out after %ss — command cancelled)",
+            &[&timeout.as_secs()],
+        ));
         return (CommandResult::new(124, combined.trim().to_owned()), stdout);
     }
     (CommandResult::new(status, combined), stdout)
@@ -445,8 +531,18 @@ impl std::fmt::Display for QueryError {
 }
 
 fn query_error(what: &str, result: &CommandResult) -> QueryError {
-    let first = result.output.trim().lines().next().map(str::to_owned).unwrap_or_else(|| tr("unknown error"));
-    QueryError { message: trf("%s failed (%d): %s", &[&what, &result.status, &first]), status: result.status, output: result.output.clone() }
+    let first = result
+        .output
+        .trim()
+        .lines()
+        .next()
+        .map(str::to_owned)
+        .unwrap_or_else(|| tr("unknown error"));
+    QueryError {
+        message: trf("%s failed (%d): %s", &[&what, &result.status, &first]),
+        status: result.status,
+        output: result.output.clone(),
+    }
 }
 
 /// Versão do kernel em execução, ou "" se não deu para saber.
@@ -485,14 +581,19 @@ impl System {
         let distro = Distro::detect();
         let backend = distro.backend(binary_in_path);
         let root = RootSession::new();
-        Self { distro, backend, root }
+        Self {
+            distro,
+            backend,
+            root,
+        }
     }
 
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = logic::capabilities(self.backend, pkexec_available());
         // O backports é do Debian estável (bookworm, trixie): não existe para testing/sid nem para derivadas.
         if !self.distro.is_debian_stable() {
-            caps.extra_kernels.retain(|e| e.id != ExtraId::DebianBackports);
+            caps.extra_kernels
+                .retain(|e| e.id != ExtraId::DebianBackports);
         }
         caps
     }
@@ -502,14 +603,22 @@ impl System {
     pub fn installed_kernels(&self) -> Result<Vec<KernelEntry>, QueryError> {
         match self.backend {
             Backend::Fedora => {
-                let r = run_command("rpm", &["-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}.%{ARCH}\\n"], QUERY_TIMEOUT);
+                let r = run_command(
+                    "rpm",
+                    &["-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}.%{ARCH}\\n"],
+                    QUERY_TIMEOUT,
+                );
                 if !r.success() {
                     return Err(query_error(&tr("the package manager"), &r));
                 }
                 Ok(logic::parse_rpm_kernels(&r.output))
             }
             Backend::Debian => {
-                let r = run_command("dpkg-query", &["-W", "-f=${Package}\\t${Status}\\n", "linux-image-*"], QUERY_TIMEOUT);
+                let r = run_command(
+                    "dpkg-query",
+                    &["-W", "-f=${Package}\\t${Status}\\n", "linux-image-*"],
+                    QUERY_TIMEOUT,
+                );
                 if !r.success() {
                     return Err(query_error(&tr("the package manager"), &r));
                 }
@@ -526,14 +635,33 @@ impl System {
         }
     }
 
-    /// Metapacotes que acompanham um kernel (só Debian/Ubuntu). Consulta sem privilégio; se falhar, volta
-    /// vazio (a remoção em si já falha fechado se não der para listar os kernels).
+    /// Metapacotes que acompanham um kernel (só Debian/Ubuntu). Para a interface,
+    /// uma falha de consulta apenas omite a explicação; a remoção usa a variante
+    /// checked abaixo e falha fechada.
     pub fn kernel_metapackages(&self) -> Vec<logic::Meta> {
+        self.kernel_metapackages_checked().unwrap_or_default()
+    }
+
+    /// Consulta autoritativa dos metapacotes. Falha de dpkg-query não pode ser
+    /// confundida com ausência de metapacotes durante uma operação destrutiva.
+    fn kernel_metapackages_checked(&self) -> Result<Vec<logic::Meta>, String> {
         if self.backend != Backend::Debian {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let r = run_command("dpkg-query", &["-W", "-f=${Package}\\t${Status}\\t${Depends}\\n", "linux-image-*"], QUERY_TIMEOUT);
-        if r.success() { logic::parse_dpkg_metapackages(&r.output) } else { Vec::new() }
+        let r = run_command(
+            "dpkg-query",
+            &[
+                "-W",
+                "-f=${Package}\t${Status}\t${Depends}\n",
+                "linux-image-*",
+            ],
+            QUERY_TIMEOUT,
+        );
+        if r.success() {
+            Ok(logic::parse_dpkg_metapackages(&r.output))
+        } else {
+            Err(r.output.trim().to_owned())
+        }
     }
 
     /// Pacotes de kernel disponíveis. Roda sem privilégio: consultar o que existe
@@ -558,7 +686,11 @@ impl System {
                 (result, packages)
             }
             Backend::Debian => {
-                let result = run_command("apt-cache", &["search", "--names-only", "^linux-image-[0-9]"], QUERY_TIMEOUT);
+                let result = run_command(
+                    "apt-cache",
+                    &["search", "--names-only", "^linux-image-[0-9]"],
+                    QUERY_TIMEOUT,
+                );
                 let packages = logic::parse_available_debian(&result.output);
                 (result, packages)
             }
@@ -594,26 +726,44 @@ impl System {
                 if !r.success() {
                     return self.unavailable_or_none(&r);
                 }
-                DefaultRead::Known(logic::parse_default_fedora(&r.output))
+                let parsed = logic::parse_default_fedora(&r.output);
+                if parsed.is_none() {
+                    return DefaultRead::Unavailable(tr("The bootloader did not return a recognizable default kernel; refusing to assume that no kernel is protected."));
+                }
+                DefaultRead::Known(parsed)
             }
             Backend::Debian => {
                 // Sem GRUB_DEFAULT=saved o padrão é implicitamente "o mais novo",
                 // escolhido pelo GRUB em tempo de boot; só reportamos o que dá para
                 // ler do `grubenv` sem alterar nada.
                 let r = self.root.run_quick(
-                    "grub-editenv /boot/grub/grubenv list 2>/dev/null || grub-editenv /boot/efi/EFI/*/grubenv list 2>/dev/null || true",
+                    "if ! command -v grub-editenv >/dev/null 2>&1; then echo 'grub-editenv is not installed' >&2; exit 127; fi; \
+                     for f in /boot/grub/grubenv /boot/efi/EFI/*/grubenv; do \
+                       [ -r \"$f\" ] || continue; grub-editenv \"$f\" list; exit $?; \
+                     done; echo 'No readable GRUB environment file found' >&2; exit 2",
                 );
                 if !r.success() {
                     return self.unavailable_or_none(&r);
                 }
-                DefaultRead::Known(logic::parse_default_debian(&r.output))
+                let parsed = logic::parse_default_debian(&r.output);
+                if parsed.is_none() {
+                    return DefaultRead::Unavailable(tr("GRUB has no recognizable saved kernel entry; refusing to assume which kernel boots by default."));
+                }
+                DefaultRead::Known(parsed)
             }
             Backend::Arch => {
                 // O Frank Core não DEFINE o padrão no Arch (quem define é o
                 // bootloader), mas precisa saber QUAL é para não deixar remover
                 // esse.
-                let (_, default) = logic::default_arch(&RealFs::new());
-                DefaultRead::Known(default)
+                let (bootloader, default) = logic::default_arch(&RealFs::new());
+                match (bootloader, default) {
+                    (Some(_), Some(version)) if !version.trim().is_empty() => DefaultRead::Known(Some(version)),
+                    (Some(name), _) => DefaultRead::Unavailable(trf(
+                        "Could not determine the default kernel from %s; refusing to assume that no kernel is protected.",
+                        &[&name as &dyn Display],
+                    )),
+                    (None, _) => DefaultRead::Unavailable(tr("Could not identify the bootloader; refusing to assume that no kernel is protected.")),
+                }
             }
             _ => DefaultRead::Known(None),
         }
@@ -626,7 +776,10 @@ impl System {
                 &[&r.output.trim()],
             ));
         }
-        DefaultRead::Known(None)
+        DefaultRead::Unavailable(trf(
+            "The bootloader query failed (%s); the default kernel cannot be verified safely.",
+            &[&r.output.trim()],
+        ))
     }
 
     pub fn set_default_kernel(&self, entry: &KernelEntry) -> CommandResult {
@@ -639,10 +792,18 @@ impl System {
                     );
                 }
                 let target = format!("/boot/vmlinuz-{}", entry.version);
-                self.root.run_quick(&format!("grubby --set-default {}", logic::shell_quote(&target)))
+                self.root.run_quick(&format!(
+                    "grubby --set-default {}",
+                    logic::shell_quote(&target)
+                ))
             }
-            Backend::Debian => self.root.run_quick(&scripts::set_default_debian_script(&entry.version)),
-            _ => CommandResult::new(1, tr("Setting the default kernel is not supported on this distribution.")),
+            Backend::Debian => self
+                .root
+                .run_quick(&scripts::set_default_debian_script(&entry.version)),
+            _ => CommandResult::new(
+                1,
+                tr("Setting the default kernel is not supported on this distribution."),
+            ),
         }
     }
 
@@ -655,16 +816,37 @@ impl System {
     pub fn remove_kernel(&self, entry: &KernelEntry) -> CommandResult {
         let verdict = self.authoritative_removal_check(entry);
         if !verdict.allowed {
-            return CommandResult::new(1, verdict.reason);
+            return CommandResult::safety_block(verdict.reason);
         }
+        self.remove_kernel_packages(entry)
+    }
+
+    /// Remove o kernel sem a verificação normal, somente depois de uma confirmação
+    /// explícita na interface. Esta exceção pode deixar a máquina sem boot, remover
+    /// o kernel escolhido pelo bootloader ou quebrar o acompanhamento por metapacote.
+    pub fn remove_kernel_forced(&self, entry: &KernelEntry) -> CommandResult {
+        self.remove_kernel_packages(entry)
+    }
+
+    fn remove_kernel_packages(&self, entry: &KernelEntry) -> CommandResult {
         let (result, targeted) = match self.backend {
             Backend::Fedora => self.remove_fedora(&entry.version),
             Backend::Debian => self.remove_debian(&entry.version),
             Backend::Arch => self.remove_arch(&entry.package),
-            _ => return CommandResult::new(1, tr("Removing kernels is not supported on this distribution.")),
+            _ => {
+                return CommandResult::new(
+                    1,
+                    tr("Removing kernels is not supported on this distribution."),
+                )
+            }
         };
         if result.success() {
-            return logic::confirm_removal(entry, &targeted, self.installed_kernels().map_err(|e| e.message), result);
+            return logic::confirm_removal(
+                entry,
+                &targeted,
+                self.installed_kernels().map_err(|e| e.message),
+                result,
+            );
         }
         result
     }
@@ -697,45 +879,104 @@ impl System {
                 };
             }
         };
-        logic::check_kernel_removal_full(entry, &running, default.as_deref(), &installed, &self.kernel_metapackages())
+        let metas = match self.kernel_metapackages_checked() {
+            Ok(metas) => metas,
+            Err(error) => {
+                return RemovalVerdict {
+                    allowed: false,
+                    reason: trf(
+                        "Could not verify Debian kernel metapackages (%s); refusing to remove a kernel because it may be protected.",
+                        &[&error],
+                    ),
+                };
+            }
+        };
+        logic::check_kernel_removal_full(entry, &running, default.as_deref(), &installed, &metas)
     }
 
     fn remove_fedora(&self, version: &str) -> (CommandResult, Vec<String>) {
-        let listed = run_command("rpm", &["-qa", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n"], QUERY_TIMEOUT);
+        let listed = run_command(
+            "rpm",
+            &["-qa", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n"],
+            QUERY_TIMEOUT,
+        );
         if !listed.success() {
-            return (CommandResult::new(1, tr("Could not list the installed rpm packages.")), vec![]);
+            return (
+                CommandResult::new(1, tr("Could not list the installed rpm packages.")),
+                vec![],
+            );
         }
         let candidates = logic::removal_candidates(&listed.output, version);
         if candidates.is_empty() {
-            return (CommandResult::new(1, trf("No rpm package matching version %s was found.", &[&version])), vec![]);
+            return (
+                CommandResult::new(
+                    1,
+                    trf("No rpm package matching version %s was found.", &[&version]),
+                ),
+                vec![],
+            );
         }
-        let quoted = candidates.iter().map(|p| logic::shell_quote(p)).collect::<Vec<_>>().join(" ");
-        (self.root.run_pkg(&format!("dnf remove -y {quoted}")), candidates)
+        let quoted = candidates
+            .iter()
+            .map(|p| logic::shell_quote(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (
+            self.root.run_pkg(&format!("dnf remove -y {quoted}")),
+            candidates,
+        )
     }
 
     fn remove_debian(&self, version: &str) -> (CommandResult, Vec<String>) {
         let listed = run_command("dpkg-query", &["-W", "-f=${Package}\\n"], QUERY_TIMEOUT);
         if !listed.success() {
-            return (CommandResult::new(1, tr("Could not list the installed packages (dpkg).")), vec![]);
+            return (
+                CommandResult::new(1, tr("Could not list the installed packages (dpkg).")),
+                vec![],
+            );
         }
-        let names: Vec<String> = listed.output.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+        let names: Vec<String> = listed
+            .output
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect();
         let candidates = logic::debian_packages_of(version, &names);
         if candidates.is_empty() {
-            return (CommandResult::new(1, trf("No package matching version %s was found.", &[&version])), vec![]);
+            return (
+                CommandResult::new(
+                    1,
+                    trf("No package matching version %s was found.", &[&version]),
+                ),
+                vec![],
+            );
         }
         // SEM `&& apt-get autoremove -y`: remover um kernel não pode cascatear em
         // remover OUTRO. O autoremove decide sozinho o que é órfão e, sem o
         // metapacote `linux-generic` segurando, o kernel de retorno entra na lista
         // — ignorando todas as garantias de `check_kernel_removal`.
-        let quoted = candidates.iter().map(|p| logic::shell_quote(p)).collect::<Vec<_>>().join(" ");
-        (self.root.run_pkg(&format!("apt-get purge -y {quoted}")), candidates)
+        let quoted = candidates
+            .iter()
+            .map(|p| logic::shell_quote(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (
+            self.root.run_pkg(&format!("apt-get purge -y {quoted}")),
+            candidates,
+        )
     }
 
     fn remove_arch(&self, package: &str) -> (CommandResult, Vec<String>) {
         if package.is_empty() {
             return (CommandResult::new(1, tr("Unknown package name.")), vec![]);
         }
-        (self.root.run_pkg(&format!("pacman -R --noconfirm {}", logic::shell_quote(package))), vec![package.to_owned()])
+        (
+            self.root.run_pkg(&format!(
+                "pacman -R --noconfirm {}",
+                logic::shell_quote(package)
+            )),
+            vec![package.to_owned()],
+        )
     }
 
     // ---------------------------------------------------------- atualizações
@@ -743,7 +984,10 @@ impl System {
     pub fn check_kernel_updates(&self) -> CommandResult {
         match scripts::check_updates_script(self.backend) {
             Some(script) => self.root.run_pkg(&script),
-            None => CommandResult::new(1, tr("Checking for updates is not supported on this distribution.")),
+            None => CommandResult::new(
+                1,
+                tr("Checking for updates is not supported on this distribution."),
+            ),
         }
     }
 
@@ -751,7 +995,10 @@ impl System {
     pub fn download_kernel_updates(&self) -> CommandResult {
         match scripts::download_updates_script(self.backend) {
             Some(script) => self.root.run_pkg(&script),
-            None => CommandResult::new(1, tr("Downloading updates is not supported on this distribution.")),
+            None => CommandResult::new(
+                1,
+                tr("Downloading updates is not supported on this distribution."),
+            ),
         }
     }
 
@@ -764,8 +1011,13 @@ impl System {
             Backend::Debian => self.root.run_pkg(&format!("apt-get install -y {quoted}")),
             // -Syu e não -S: instalar um kernel específico sem sincronizar o resto do
             // sistema é partial update.
-            Backend::Arch => self.root.run_pkg(&format!("pacman -Syu --noconfirm {quoted}")),
-            _ => CommandResult::new(1, tr("Installing kernel packages is not supported on this distribution.")),
+            Backend::Arch => self
+                .root
+                .run_pkg(&format!("pacman -Syu --noconfirm {quoted}")),
+            _ => CommandResult::new(
+                1,
+                tr("Installing kernel packages is not supported on this distribution."),
+            ),
         }
     }
 
@@ -792,11 +1044,17 @@ impl System {
 
     pub fn install_extra_kernel(&self, id: ExtraId) -> CommandResult {
         match (self.backend, id) {
-            (Backend::Fedora, ExtraId::CachyOs) => self.root.run_pkg("dnf copr enable -y bieszczaders/kernel-cachyos && dnf install -y kernel-cachyos"),
+            (Backend::Fedora, ExtraId::CachyOs) => self.root.run_pkg(
+                "dnf copr enable -y bieszczaders/kernel-cachyos && dnf install -y kernel-cachyos",
+            ),
             // Comando da página oficial do Fedora Project para o COPR @kernel-vanilla: habilita o COPR
             // e ATUALIZA os pacotes de kernel a partir dele (não é um `dnf install` de pacote novo).
-            (Backend::Fedora, ExtraId::VanillaStable) => self.root.run_pkg(logic::VANILLA_STABLE_COMMAND),
-            (Backend::Arch, ExtraId::Zen) => self.root.run_pkg("pacman -Syu --noconfirm linux-zen linux-zen-headers"),
+            (Backend::Fedora, ExtraId::VanillaStable) => {
+                self.root.run_pkg(logic::VANILLA_STABLE_COMMAND)
+            }
+            (Backend::Arch, ExtraId::Zen) => self
+                .root
+                .run_pkg("pacman -Syu --noconfirm linux-zen linux-zen-headers"),
             (Backend::Debian, ExtraId::DebianBackports) => {
                 match scripts::debian_backports_script(self.distro.codename.trim(), "/etc/apt", scripts::DEBIAN_KEYRING) {
                     Ok(script) => self.root.run_pkg(&script),
@@ -823,14 +1081,19 @@ impl System {
                     ),
                 }
             }
-            _ => CommandResult::new(1, tr("No install shortcut is available on this distribution.")),
+            _ => CommandResult::new(
+                1,
+                tr("No install shortcut is available on this distribution."),
+            ),
         }
     }
 }
 
 /// Estado do Secure Boot lido do firmware (`None` = BIOS, ou sem como saber).
 pub fn secure_boot_state() -> Option<bool> {
-    fs::read(logic::SECURE_BOOT_VAR).ok().and_then(|data| logic::parse_secure_boot(&data))
+    fs::read(logic::SECURE_BOOT_VAR)
+        .ok()
+        .and_then(|data| logic::parse_secure_boot(&data))
 }
 
 #[cfg(test)]
@@ -868,7 +1131,10 @@ mod tests {
     fn linha_forjada_no_formato_do_marcador_nao_engana() {
         let s = session();
         let r = s.run_quick("echo __FRANK_END_00000000000000000000000000000000__:0; exit 7");
-        assert_eq!(r.status, 7, "o status real tem que valer, não o da linha impressa");
+        assert_eq!(
+            r.status, 7,
+            "o status real tem que valer, não o da linha impressa"
+        );
         assert!(r.output.contains("__FRANK_END_"));
         s.shutdown();
     }
@@ -878,7 +1144,11 @@ mod tests {
         let s = session();
         let start = Instant::now();
         let r = s.run("sleep 30", 1, 1);
-        assert!(start.elapsed() < Duration::from_secs(10), "demorou {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "demorou {:?}",
+            start.elapsed()
+        );
         assert_eq!(r.status, 124);
         assert!(r.output.contains("timed out"));
         let r = s.run_quick("echo vivo");
@@ -916,7 +1186,11 @@ mod tests {
         let start = Instant::now();
         let r = s.run_quick("echo nunca");
         assert_eq!(r.status, 126);
-        assert!(start.elapsed() < Duration::from_secs(5), "girou até o prazo: {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "girou até o prazo: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -935,7 +1209,11 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         let start = Instant::now();
         s.shutdown();
-        assert!(start.elapsed() < Duration::from_secs(5), "shutdown demorou {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "shutdown demorou {:?}",
+            start.elapsed()
+        );
         assert!(!handle.join().unwrap().success());
     }
 
@@ -955,10 +1233,21 @@ mod tests {
 
     #[test]
     fn saida_normal_nao_se_mistura_com_a_de_erro() {
-        let (result, stdout) = run_split("sh", &["-c", "echo '{\"a\":1}'; echo AVISO >&2"], Duration::from_secs(5));
+        let (result, stdout) = run_split(
+            "sh",
+            &["-c", "echo '{\"a\":1}'; echo AVISO >&2"],
+            Duration::from_secs(5),
+        );
         assert!(result.success());
-        assert_eq!(stdout.trim(), "{\"a\":1}", "o JSON não pode vir com o aviso junto");
-        assert!(result.output.contains("AVISO"), "para o usuário a saída junta continua valendo");
+        assert_eq!(
+            stdout.trim(),
+            "{\"a\":1}",
+            "o JSON não pode vir com o aviso junto"
+        );
+        assert!(
+            result.output.contains("AVISO"),
+            "para o usuário a saída junta continua valendo"
+        );
     }
 
     #[test]
@@ -969,6 +1258,9 @@ mod tests {
     #[test]
     fn running_kernel_nunca_devolve_mensagem_de_erro() {
         let r = running_kernel();
-        assert!(r.is_empty() || r.chars().next().unwrap().is_ascii_digit(), "{r:?}");
+        assert!(
+            r.is_empty() || r.chars().next().unwrap().is_ascii_digit(),
+            "{r:?}"
+        );
     }
 }

@@ -32,25 +32,23 @@ apt ou pacman, o app explica por que não se aplica em vez de tentar.
 Português e inglês, pelo idioma do sistema (`LANG`), com o catálogo de
 traduções herdado da base.
 
-## Proteções (herdadas da base)
+## Política de remoção de kernels
 
-Remover um kernel só é permitido se:
+A remoção normal aplica verificações antes de executar o gerenciador de pacotes:
 
-1. não é o kernel em execução;
+1. não remove o kernel em execução;
+2. exige identificar o kernel em execução;
+3. evita remover o kernel selecionado pelo bootloader;
+4. exige que permaneça pelo menos um kernel de reserva (dois instalados antes da remoção);
+5. no Debian/Ubuntu, verifica os metapacotes que acompanham o kernel.
 
-2. dá para identificar o kernel em execução (senão nada é removível);
+A interface mostra o motivo quando uma dessas verificações bloqueia a remoção. Nesse caso, o usuário também pode escolher **Remover mesmo assim** e confirmar em um diálogo destrutivo. Essa opção ignora as verificações preventivas do Frank Core e tenta executar a remoção solicitada pelo gerenciador nativo de pacotes. O próprio `dnf`, `apt` ou `pacman` ainda pode recusar a operação por suas regras de dependências ou por outros erros.
 
-3. não é o kernel que o bootloader vai iniciar;
+A remoção forçada é uma decisão consciente do administrador: pode remover o kernel em execução (que continuará carregado até reiniciar), o kernel escolhido pelo bootloader, o último kernel instalado ou um kernel acompanhado por metapacote. As consequências podem incluir falha na próxima inicialização e interrupção das atualizações automáticas de kernel. O aviso e a confirmação existem para tornar esse risco explícito, não para retirar do usuário a decisão final.
 
-4. sobram pelo menos 2 kernels.
+A verificação normal é reavaliada no instante da remoção, usando o estado atual do sistema. A interface também reconhece um bloqueio autoritativo por um resultado tipado, não pela busca de palavras na mensagem; assim, a opção de exceção continua disponível mesmo quando a mensagem muda ou está traduzida.
 
-A regra é uma só (`logic::check_kernel_removal`): a tela a usa para desabilitar o botão e mostrar o motivo, e o comando de remoção a usa **de novo**, lendo o sistema, no instante exato da remoção. Se não der para listar os kernels ou ler o bootloader, ele recusa. Depois do `dnf remove`/`apt-get purge`/`pacman -R` o app relê os kernels e só diz "removido" se o pacote realmente saiu.
-
-No Arch o app não define o padrão (quem define é o bootloader), mas **lê** a escolha do GRUB, systemd-boot, rEFInd ou Limine para não deixar remover esse kernel.
-
-No Debian/Ubuntu, o kernel acompanhado pelo metapacote (`linux-image-amd64`,
-`linux-image-generic`...) também não pode ser removido: isso derrubaria o
-metapacote e o sistema deixaria de receber kernels novos.
+No Arch o app não define o padrão (quem define é o bootloader), mas lê a escolha do GRUB, systemd-boot, rEFInd ou Limine.
 
 ## Privilégios
 
@@ -66,7 +64,7 @@ Se preferir instalar à mão, as dependências de desenvolvimento são:
 
 - Fedora: `sudo dnf install gtk4-devel libadwaita-devel gcc pkgconf-pkg-config rust cargo`
 
-- Debian/Ubuntu: `sudo apt install libgtk-4-dev libadwaita-1-dev build-essential pkg-config rustc cargo`
+- Debian/Ubuntu/Mint: `sudo apt install libgtk-4-dev libadwaita-1-dev build-essential pkg-config curl gnupg pkexec` (e `rustc cargo` se o `apt` oferecer 1.78+; no **Linux Mint 22 / Ubuntu 24.04**, o `apt` traz Rust 1.75, então instale via `rustup`)
 
 - Arch: `sudo pacman -S gtk4 libadwaita base-devel rust`
 
@@ -90,7 +88,7 @@ O empacotamento inicial está em `packaging/`:
 ./packaging/build-rpm.sh --srpm   # gera só o SRPM
 ```
 
-O resultado é `frank-core-27.1.2-1.<dist>.x86_64.rpm`, instalável com
+O resultado é `frank-core-27.1.6-1.<dist>.x86_64.rpm`, instalável com
 `sudo dnf install ./frank-core-*.rpm`. O spec segue o padrão do Fedora (Rust +
 GTK 4 + libadwaita) e instala binário, `.desktop`, ícone e metainfo AppStream.
 Veja `packaging/README.md` para os detalhes e para o caminho de build no Koji.
@@ -115,7 +113,7 @@ O app **não grava nenhum arquivo de registro**. Quando uma operação falha, a 
 
 ## Versões
 
-Padrão do FrankOS: **AA.VV.CC** (ano . versão . correção; a cada dez correções sobe a versão). No `Cargo.toml` e nos nomes de arquivo aparece sem zeros à esquerda (27.1.2 = 27.01.02). A versão aparece na aba Sobre e em `frank-core --version`.
+Padrão do FrankOS: **AA.VV.CC** (ano . versão . correção; a cada dez correções sobe a versão). No `Cargo.toml` e nos nomes de arquivo aparece sem zeros à esquerda (27.1.6 = 27.01.06). A versão aparece na aba Sobre e em `frank-core --version`.
 
 ## Licença
 

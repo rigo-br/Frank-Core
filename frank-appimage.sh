@@ -64,6 +64,22 @@ ICON_KEY="$(sed -n 's/^Icon=//p' "$DESKTOP" | head -n1)"
 # ----------------------------------------------------------------- dependências
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Garante que instalações feitas pelo rustup sejam encontradas mesmo sem reabrir o terminal.
+[[ -d "$HOME/.cargo/bin" ]] && case ":$PATH:" in
+  *":$HOME/.cargo/bin:"*) ;;
+  *) PATH="$HOME/.cargo/bin:$PATH"; export PATH ;;
+esac
+
+apt_rustc_ok() {
+  have apt-cache || return 0
+  local cand minor
+  cand="$(LC_ALL=C apt-cache policy rustc 2>/dev/null | awk '/Candidate:/ {print $2}')"
+  case "$cand" in ""|"(none)") return 1 ;; esac
+  minor="$(printf '%s' "$cand" | sed -E 's/^([0-9]+:)?1\.([0-9]+).*/\2/')"
+  [[ "$minor" =~ ^[0-9]+$ ]] || return 0
+  (( minor >= 78 ))
+}
+
 # Lido num subshell: o os-release define NAME e VERSION, que sobrescreveriam os do pacote.
 OS_IDS=""
 [[ -r /etc/os-release ]] && OS_IDS="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
@@ -72,7 +88,7 @@ for item in $OS_IDS; do
   case "$item" in
     fedora|rhel|centos|rocky|almalinux|nobara) FAMILY=fedora; break ;;
     debian|ubuntu|linuxmint|pop|elementary|zorin|kali) FAMILY=debian; break ;;
-    arch|manjaro|endeavouros|cachyos|garuda) FAMILY=arch; break ;;
+    arch|archlinux|manjaro|endeavouros|cachyos|steamos|garuda|artix|archarm|blendos|manjaro-arm) FAMILY=arch; break ;;
   esac
 done
 
@@ -88,25 +104,43 @@ have patchelf || missing+=("patchelf")
 have file || missing+=("file")
 have curl || have wget || missing+=("curl")
 
+need_rust_via_rustup=0
 if ((${#missing[@]})); then
   echo "Faltam dependências: ${missing[*]}"
   case "$FAMILY" in
     fedora) CMD="sudo dnf install -y rust cargo gcc pkgconf-pkg-config gtk4-devel libadwaita-devel patchelf file curl" ;;
-    debian) CMD="sudo apt install -y cargo rustc build-essential pkg-config libgtk-4-dev libadwaita-1-dev patchelf file curl desktop-file-utils" ;;
+    debian)
+      DEBIAN_PKGS="build-essential pkg-config libgtk-4-dev libadwaita-1-dev patchelf file curl gnupg pkexec desktop-file-utils"
+      if ! (have cargo && have rustc); then
+        if apt_rustc_ok; then
+          DEBIAN_PKGS="cargo rustc $DEBIAN_PKGS"
+        else
+          need_rust_via_rustup=1
+        fi
+      fi
+      CMD="sudo apt install -y $DEBIAN_PKGS"
+      ;;
     arch)   CMD="sudo pacman -S --needed --noconfirm rust base-devel gtk4 libadwaita patchelf file curl" ;;
     *)      CMD="" ;;
   esac
   [[ -n "$CMD" ]] || die "não reconheci a distro; instale: ${missing[*]}"
   echo "Comando: $CMD"
+  (( need_rust_via_rustup )) && echo "Obs.: o 'rustc' do apt nesta distro (ex.: Mint 22 / Ubuntu 24.04) é anterior ao 1.78; instale via rustup depois."
   if [[ "${FRANK_YES:-0}" == 1 ]]; then answer=s; else read -r -p "Instalar agora? [S/n] " answer || answer=n; fi
   case "${answer:-s}" in [sSyY]*|"") $CMD ;; *) die "cancelado." ;; esac
 fi
 
+if (( need_rust_via_rustup )); then
+  die "instale o Rust 1.78+ com: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
+fi
+
 pkg-config --atleast-version=1.5 libadwaita-1 2>/dev/null \
   || die "libadwaita $(pkg-config --modversion libadwaita-1 2>/dev/null || echo '?') é antiga; precisa da 1.5 ou mais nova."
+rustc_minor="$(rustc --version | sed -E 's/^rustc 1\.([0-9]+).*/\1/')"
 if [[ "$EDITION" == "2024" ]]; then
-  minor="$(rustc --version | sed -E 's/^rustc 1\.([0-9]+).*/\1/')"
-  (( minor >= 85 )) || die "o módulo usa a edição 2024 e precisa do Rust 1.85+ (você tem $(rustc --version))."
+  (( rustc_minor >= 85 )) || die "o módulo usa a edição 2024 e precisa do Rust 1.85+ (você tem $(rustc --version))."
+else
+  (( rustc_minor >= 78 )) || die "o projeto precisa do Rust 1.78+ (você tem $(rustc --version)). Use o rustup para atualizar."
 fi
 
 # ----------------------------------------------------------------- ferramentas do AppImage

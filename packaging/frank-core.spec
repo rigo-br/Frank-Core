@@ -5,7 +5,7 @@
 %{!?_licensedir:%global _licensedir %{_datadir}/licenses}
 
 Name:           frank-core
-Version:        27.1.2
+Version:        27.1.6
 Release:        1%{?dist}
 Summary:        Gerenciamento gráfico de kernels para FrankOS
 
@@ -21,6 +21,7 @@ BuildRequires:  gtk4-devel
 BuildRequires:  libadwaita-devel
 BuildRequires:  desktop-file-utils
 Requires:       hicolor-icon-theme
+Recommends:     polkit
 
 %description
 Frank Core é o módulo de gerenciamento de kernels do ecossistema FrankOS.
@@ -29,8 +30,9 @@ Ele lista os kernels instalados, mostra o kernel em execução e o padrão do
 bootloader, procura e instala atualizações e permite instalar kernels
 alternativos (XanMod, Liquorix, backports do Debian, CachyOS e linux-zen).
 
-A remoção segue regras de segurança: nunca remove o kernel em execução, nem o
-kernel padrão do bootloader, e sempre mantém pelo menos dois kernels.
+A remoção normal verifica o kernel em execução, o padrão do bootloader,
+os kernels de reserva e os metapacotes. O administrador pode optar por uma
+remoção forçada após aviso e confirmação explícita, assumindo os riscos.
 
 Funciona em Fedora, Debian/Ubuntu e Arch (e derivadas).
 
@@ -64,6 +66,22 @@ cargo test --release --locked
 %{_metainfodir}/%{app_id}.metainfo.xml
 
 %changelog
+* Mon Dec 21 2026 Rigo <rigo-br@users.noreply.github.com> - 27.1.6-1
+- Usa resultado tipado para identificar bloqueios de segurança, sem analisar o texto da mensagem.
+- Alinha a documentação e os metadados à política de remoção forçada confirmada pelo administrador.
+
+* Mon Dec 21 2026 Rigo <rigo-br@users.noreply.github.com> - 27.1.5-1
+- Explica a recusa de remoção de kernels e adiciona uma exceção explícita com confirmação destrutiva.
+
+* Mon Dec 21 2026 Rigo <rigo-br@users.noreply.github.com> - 27.1.4-1
+- Bloqueia a remoção quando não é possível verificar o kernel padrão ou os metapacotes Debian.
+- Remove mascaramento de falhas na leitura do GRUB.
+
+* Mon Dec 21 2026 Rigo <rigo-br@users.noreply.github.com> - 27.1.3-1
+- Corrige codinome de derivadas Ubuntu/Debian (Linux Mint e LMDE), rollback do chaveiro GPG e detecção de atualizações do XanMod e do checkupdates no Arch.
+- Torna parsers de os-release, .repo, sources.list e deb822 mais robustos e melhora as dependências de build para Linux Mint.
+- Adiciona Recommends: polkit e alinha listas de distros entre código e scripts.
+
 * Thu Dec 03 2026 Rigo <rigo-br@users.noreply.github.com> - 27.1.2-1
 - A aba Instalar esconde kernels que já estão instalados (dnf5/apt/pacman).
 - Remove widget duplicado de copiar detalhes.

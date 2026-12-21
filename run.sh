@@ -24,6 +24,27 @@ done
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Garante que instalações feitas pelo rustup sejam encontradas mesmo sem reabrir o terminal.
+[ -d "$HOME/.cargo/bin" ] && case ":$PATH:" in
+    *":$HOME/.cargo/bin:"*) ;;
+    *) PATH="$HOME/.cargo/bin:$PATH"; export PATH ;;
+esac
+
+# Retorna 0 se o candidato `rustc` do apt for 1.78+ (ou não der para saber).
+apt_rustc_ok() {
+    have apt-cache || return 0
+    local cand minor
+    cand=$(LC_ALL=C apt-cache policy rustc 2>/dev/null | awk '/Candidate:/ {print $2}')
+    case "$cand" in
+        ""|"(none)") return 1 ;;
+    esac
+    minor=$(printf '%s' "$cand" | sed -E 's/^([0-9]+:)?1\.([0-9]+).*/\2/')
+    case "$minor" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$minor" -ge 78 ]
+}
+
 # ---------------------------------------------------------------- família da distro
 ID=""; ID_LIKE=""
 [ -r /etc/os-release ] && . /etc/os-release
@@ -32,7 +53,7 @@ for item in $ID $ID_LIKE; do
     case "$item" in
         fedora|rhel|centos|rocky|almalinux|nobara) FAMILY=fedora; break ;;
         debian|ubuntu|linuxmint|pop|elementary|zorin|kali) FAMILY=debian; break ;;
-        arch|manjaro|endeavouros|cachyos|garuda) FAMILY=arch; break ;;
+        arch|archlinux|manjaro|endeavouros|cachyos|steamos|garuda|artix|archarm|blendos|manjaro-arm) FAMILY=arch; break ;;
     esac
 done
 
@@ -45,12 +66,28 @@ if have pkg-config; then
     pkg-config --exists gtk4 2>/dev/null || missing+=("GTK 4 (desenvolvimento)")
     pkg-config --exists libadwaita-1 2>/dev/null || missing+=("libadwaita (desenvolvimento)")
 fi
+if [ "$FAMILY" = debian ]; then
+    have pkexec || missing+=("pkexec")
+    have curl || have wget || missing+=("curl")
+    have gpg || missing+=("gnupg")
+fi
 
+need_rust_via_rustup=0
 if [ ${#missing[@]} -gt 0 ]; then
     echo "Faltam dependências: ${missing[*]}"
     case "$FAMILY" in
         fedora) CMD="sudo dnf install -y gtk4-devel libadwaita-devel gcc pkgconf-pkg-config rust cargo" ;;
-        debian) CMD="sudo apt install -y libgtk-4-dev libadwaita-1-dev build-essential pkg-config rustc cargo" ;;
+        debian)
+            DEBIAN_PKGS="libgtk-4-dev libadwaita-1-dev build-essential pkg-config curl gnupg pkexec"
+            if ! (have cargo && have rustc); then
+                if apt_rustc_ok; then
+                    DEBIAN_PKGS="$DEBIAN_PKGS rustc cargo"
+                else
+                    need_rust_via_rustup=1
+                fi
+            fi
+            CMD="sudo apt install -y $DEBIAN_PKGS"
+            ;;
         arch)   CMD="sudo pacman -S --needed --noconfirm gtk4 libadwaita base-devel rust" ;;
         *)      CMD="" ;;
     esac
@@ -60,6 +97,10 @@ if [ ${#missing[@]} -gt 0 ]; then
         exit 1
     fi
     echo "Comando: $CMD"
+    if [ "$need_rust_via_rustup" = 1 ]; then
+        echo "Obs.: o pacote 'rustc' do apt nesta distro (ex.: Linux Mint 22 / Ubuntu 24.04) é anterior ao 1.78."
+        echo "Não vou instalar um Rust antigo; depois das dependências do sistema, instale via rustup."
+    fi
     if [ "$ASSUME_YES" = 1 ]; then
         answer=s
     else
@@ -71,16 +112,25 @@ if [ ${#missing[@]} -gt 0 ]; then
     esac
 fi
 
+if [ "$need_rust_via_rustup" = 1 ]; then
+    echo ""
+    echo "Agora instale o Rust 1.78+ com o rustup:"
+    echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
+    echo "Depois rode ./run.sh novamente."
+    exit 1
+fi
+
 # ---------------------------------------------------------------- versões mínimas
 if ! pkg-config --atleast-version=1.5 libadwaita-1 2>/dev/null; then
     echo "A libadwaita instalada é antiga ($(pkg-config --modversion libadwaita-1 2>/dev/null || echo '?')); o Frank Core precisa da 1.5 ou mais nova."
-    echo "(Debian 12 e Ubuntu 22.04 não servem; Debian 13, Ubuntu 24.04, Mint 22 e Fedora servem.)"
+    echo "(Debian 12, LMDE 6 e Ubuntu 22.04 não servem; Debian 13, Ubuntu 24.04, Mint 22, LMDE 7 e Fedora servem.)"
     exit 1
 fi
 cargo_minor=$(cargo --version | sed -E 's/^cargo 1\.([0-9]+).*/\1/')
 if [ "${cargo_minor:-0}" -lt 78 ] 2>/dev/null; then
     echo "O cargo é antigo ($(cargo --version)); o projeto precisa do 1.78 ou mais novo (Cargo.lock v4)."
-    echo "Atualize o Rust (por exemplo com rustup, ou o pacote rustc-1.8x da sua distro)."
+    echo "Atualize o Rust com o rustup:"
+    echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
     exit 1
 fi
 

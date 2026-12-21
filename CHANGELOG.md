@@ -1,8 +1,42 @@
+## 27.1.6 — classificação tipada dos bloqueios e política de remoção
+
+- **Bloqueios tipados (`logic.rs`, `system.rs`, `main.rs`):** a interface reconhece a recusa da verificação normal por um tipo de resultado, não pela busca de `refus`/`recus` no texto. A opção de remoção forçada também aparece quando a checagem autoritativa bloqueia a operação entre a atualização da tela e a execução.
+- **Documentação e interface:** README, AppStream, descrição RPM e texto da visão geral distinguem a remoção normal da remoção forçada; deixam explícito que a exceção ignora as verificações do Frank Core e que o gerenciador nativo ainda pode recusar a operação.
+- **Teste de regressão:** verifica que uma mensagem genérica contendo “refusing” não é classificada como bloqueio de segurança.
+- Versão 27.1.6.
+
+## 27.1.5 — exceção explícita na remoção de kernels
+
+- A remoção normal continua falhando de forma conservadora quando não é possível confirmar a segurança.
+- A interface agora explica o motivo do bloqueio e oferece **Remover mesmo assim** somente após uma confirmação destrutiva explícita.
+- A exceção também aparece quando a verificação autoritativa falha entre a tela e o comando.
+- Versão 27.1.5.
+
+## 27.1.4 — verificações de segurança na remoção de kernels
+
+- **Kernel padrão (Fedora/Debian):** falhas na consulta do bootloader e respostas sem uma entrada reconhecível agora são tratadas como estado desconhecido. A remoção é bloqueada em vez de assumir que nenhum kernel está protegido.
+- **GRUB no Debian/Ubuntu:** removido `|| true`; a consulta verifica a existência do `grub-editenv` e procura arquivos `grubenv` legíveis, preservando o código de erro real.
+- **Metapacotes Debian/Ubuntu:** a consulta usada na remoção agora distingue uma lista vazia de uma falha do `dpkg-query`. Se não for possível verificar os metapacotes, a remoção é bloqueada.
+- **Interface:** a consulta informativa continua tolerante a falhas para não interromper a abertura da tela; a validação autoritativa da remoção falha fechada.
+- Versão 27.1.4.
+
 # Changelog
 
 Versionamento do FrankOS: **AA.VV.CC** (ano . versão . correção); a cada dez correções sobe a versão.
 O Frank Core é a adaptação do Monolito Core (antes Nexus Core); as entradas abaixo de 27.1.0
 são o histórico herdado e mantêm os nomes antigos.
+
+## 27.1.3 — correções de suporte, parsers, rollback e dependências do Mint
+
+- **Linux Mint / LMDE e derivadas (`distro.rs`):** `codename` agora prioriza `UBUNTU_CODENAME` e `DEBIAN_CODENAME` antes de `VERSION_CODENAME`, evitando suites inválidas (ex.: `xia`/`faye`) nos repositórios do XanMod/Liquorix.
+- **Rollback completo do chaveiro GPG (`scripts.rs`):** XanMod e Liquorix agora fazem backup e restauram/removem o arquivo `.gpg` em `/etc/apt/keyrings/` caso `apt update`, a checagem do pacote ou a instalação falhem.
+- **Atualizações no Debian/Ubuntu/Mint e Arch (`scripts.rs`):** o filtro do `apt` inclui o metapacote `linux-xanmod*`; no Arch, os códigos de saída do `checkupdates` (`0`, `2`, erro) são tratados sem mascarar falhas de rede como "sem atualizações".
+- **Fedora (`logic.rs`):** `FEDORA_KERNEL_NAMES` usa `kernel-cachyos*` para descobrir variantes como LTO/BORE.
+- **Parsers e i18n (`distro.rs`, `sources.rs`, `i18n.rs`, `logic.rs`):** `os-release` preserva `#` e escapes dentro de aspas; `parse_repo_file` compara COPR por domínio e aceita `false`/`no`; `host_of` trata `?query`, `#fragment` e IPv6; `parse_apt_list` ignora comentários inline; `parse_apt_sources` aceita CRLF, linhas em branco com espaços e continuação indentada; `fill` preserva `%d` sem argumento; `redact` trata barra final em `HOME`.
+- **Limpeza (`scripts.rs`, `main.rs`):** extraídos `validate_codename` e `render_script`; removido wrapper `launch` desnecessário em `install_page` e limpeza explícita de `selected` ao refiltrar.
+- **Dependências de build para Linux Mint (`run.sh`, `frank-appimage.sh`, `README.md`):** carrega `~/.cargo/bin` no `PATH`, verifica se o `rustc` do `apt` é 1.78+ (no Mint 22 / Ubuntu 24.04 é 1.75 e orienta usar `rustup`), inclui `pkexec`, `curl` e `gnupg`, e alinha as listas de distros com `distro.rs`.
+- **Empacotamento RPM (`packaging/frank-core.spec`):** adicionado `Recommends: polkit`.
+- Versão 27.1.3.
 
 ## 27.1.2 — kernels já instalados na aba Instalar
 

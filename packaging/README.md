@@ -30,14 +30,14 @@ sudo dnf install rpm-build cargo rust gcc pkgconf-pkg-config \
 Os arquivos saem em `packaging/dist/`:
 
 ```
-frank-core-27.1.2-1.fcXX.x86_64.rpm
-frank-core-27.1.2-1.fcXX.src.rpm
+frank-core-27.1.6-1.fcXX.x86_64.rpm
+frank-core-27.1.6-1.fcXX.src.rpm
 ```
 
 Instalar/testar localmente:
 
 ```bash
-sudo dnf install ./packaging/dist/frank-core-27.1.2-1.*.x86_64.rpm
+sudo dnf install ./packaging/dist/frank-core-27.1.6-1.*.x86_64.rpm
 frank-core --version
 ```
 

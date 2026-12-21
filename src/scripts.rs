@@ -31,7 +31,7 @@ pub fn check_updates_script(backend: Backend) -> Option<String> {
         // o erro.
         Backend::Debian => Some(format!(
             "apt-get update -qq || exit 1; \
-             out=$(apt list --upgradable 2>/dev/null | grep -E '^linux-(image|modules|headers)'); \
+             out=$(apt list --upgradable 2>/dev/null | grep -E '^linux-(image|modules|headers|xanmod)'); \
              if [ -n \"$out\" ]; then echo \"$out\"; exit 100; else echo {}; exit 0; fi",
             shell_quote(&tr("No kernel update available."))
         )),
@@ -39,12 +39,16 @@ pub fn check_updates_script(backend: Backend) -> Option<String> {
         // já é mexer no sistema. A saída honesta é o `checkupdates`
         // (pacman-contrib), que sincroniza num banco temporário e SÓ consulta.
         // Sem ele, o script diz isso e aponta para o botão que atualiza, em vez
-        // de atualizar escondido. `|| exit 1` pelo mesmo motivo do Debian.
+        // de atualizar escondido. Códigos do `checkupdates`: 0 = há atualizações,
+        // 2 = nenhuma atualização, qualquer outro = erro (nunca mascarar como "em dia").
         Backend::Arch => {
             let not_kernel = logic::ARCH_NOT_KERNEL.iter().map(|m| m.trim_start_matches('-')).collect::<Vec<_>>().join("|");
             Some(format!(
                 "if command -v checkupdates >/dev/null 2>&1; then \
-                 out=$(checkupdates 2>/dev/null | grep -E '^{body} ' | grep -vE -- '({not_kernel})'); \
+                 raw=$(checkupdates 2>&1); rc=$?; \
+                 if [ \"$rc\" -eq 2 ]; then echo {none}; exit 0; fi; \
+                 if [ \"$rc\" -ne 0 ]; then printf '%s\\n' \"$raw\" >&2; exit 1; fi; \
+                 out=$(printf '%s\\n' \"$raw\" | grep -E '^{body} ' | grep -vE -- '({not_kernel})'); \
                  if [ -n \"$out\" ]; then echo \"$out\"; exit 100; else echo {none}; exit 0; fi; \
                  fi; \
                  echo {missing} >&2; exit 1",
@@ -63,7 +67,7 @@ pub fn download_updates_script(backend: Backend) -> Option<String> {
     match backend {
         Backend::Fedora => Some("dnf upgrade --downloadonly -y 'kernel*' 'kernel-cachyos*'".to_owned()),
         Backend::Debian => Some(format!(
-            "pkgs=$(apt list --upgradable 2>/dev/null | grep -E '^linux-(image|modules|headers)' | cut -d/ -f1 | tr '\\n' ' '); \
+            "pkgs=$(apt list --upgradable 2>/dev/null | grep -E '^linux-(image|modules|headers|xanmod)' | cut -d/ -f1 | tr '\\n' ' '); \
              if [ -z \"$pkgs\" ]; then echo {}; exit 0; fi; \
              apt-get install --download-only -y --only-upgrade $pkgs",
             shell_quote(&tr("Nothing to download."))
@@ -168,8 +172,9 @@ KEYTMP=$(mktemp) || fail "$M_TMP"
 # O `trap` entra logo depois do PRIMEIRO mktemp: registrá-lo só depois dos dois
 # deixava o `KEYTMP` órfão em /tmp (como root, para sempre) quando o segundo
 # falhava. `${VAR:-}` porque o `trap` também roda no caminho do primeiro `fail`.
-trap 'rm -f "${KEYTMP:-}" "${PREV:-}"' EXIT
+trap 'rm -f "${KEYTMP:-}" "${PREV:-}" "${PREV_KEY:-}"' EXIT
 PREV=$(mktemp) || fail "$M_TMP"
+PREV_KEY=$(mktemp) || fail "$M_TMP"
 HAD_LIST=0
 if [ -f "$LIST" ]; then
   # Falha aqui é FALHA, e não "não existia": com `&&` silencioso, `HAD_LIST`
@@ -178,7 +183,15 @@ if [ -f "$LIST" ]; then
   cp -p "$LIST" "$PREV" || fail "$(printf "$M_SAVE_LIST" "$LIST")"
   HAD_LIST=1
 fi
-undo_list() { if [ "$HAD_LIST" = 1 ]; then cp -p "$PREV" "$LIST"; else rm -f "$LIST"; fi; }
+HAD_KEY=0
+if [ -f "$KEYRING" ]; then
+  cp -p "$KEYRING" "$PREV_KEY" || fail "$(printf "$M_SAVE_LIST" "$KEYRING")"
+  HAD_KEY=1
+fi
+undo_list() {
+  if [ "$HAD_LIST" = 1 ]; then cp -p "$PREV" "$LIST"; else rm -f "$LIST"; fi
+  if [ "$HAD_KEY" = 1 ]; then cp -p "$PREV_KEY" "$KEYRING"; else rm -f "$KEYRING"; fi
+}
 
 # Um Debian recém-instalado não traz curl nem wget. Em vez de falhar, instala o curl
 # (a única coisa que muda antes do repositório; o resto continua sem tocar no sistema).
@@ -254,16 +267,34 @@ fi
 echo "$M_DONE"
 "#;
 
-/// Script (bash) que instala o XanMod no Debian/Ubuntu, com etapas visíveis e
-/// desfazendo o repositório se algo falhar. O codinome vem do `os-release` e é
-/// validado antes de entrar no script. `keyring_dir` e `list_path` existem para
-/// os testes rodarem o script num diretório temporário.
-pub fn xanmod_install_script(codename: &str, distro_name: &str, keyring_dir: &str, list_path: &str) -> Result<String, String> {
+fn validate_codename(codename: &str) -> Result<(), String> {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{1,30}$").expect("regex"));
     if !re.is_match(codename) {
         return Err(format!("codinome inválido: {codename:?}"));
     }
+    Ok(())
+}
+
+fn render_script(template: &str, values: &[(&str, String)]) -> String {
+    let mut script = template.to_owned();
+    for (marker, value) in values {
+        script = script.replace(marker, &shell_quote(value));
+    }
+    script
+}
+
+/// Script (bash) que instala o XanMod no Debian/Ubuntu, com etapas visíveis e
+/// desfazendo o repositório se algo falhar. O codinome vem do `os-release` e é
+/// validado antes de entrar no script. `keyring_dir` e `list_path` existem para
+/// os testes rodarem o script num diretório temporário.
+pub fn xanmod_install_script(
+    codename: &str,
+    distro_name: &str,
+    keyring_dir: &str,
+    list_path: &str,
+) -> Result<String, String> {
+    validate_codename(codename)?;
     let values: Vec<(&str, String)> = vec![
         ("@CODENAME@", codename.to_owned()),
         ("@DISTRO@", distro_name.to_owned()),
@@ -301,11 +332,7 @@ pub fn xanmod_install_script(codename: &str, distro_name: &str, keyring_dir: &st
         ("@M_NEED_CURL@", tr("Neither curl nor wget is installed; installing curl to download the key...")),
         ("@M_CURL_FAIL@", tr("Could not install curl, which is needed to download the key. Nothing was changed.")),
     ];
-    let mut script = XANMOD_SCRIPT.to_owned();
-    for (marker, value) in values {
-        script = script.replace(marker, &shell_quote(&value));
-    }
-    Ok(script)
+    Ok(render_script(XANMOD_SCRIPT, &values))
 }
 
 // ------------------------------------------------------------ Liquorix
@@ -363,15 +390,24 @@ M_DONE=@M_DONE@
 fail() { echo "✗ $1"; exit 1; }
 
 KEYTMP=$(mktemp) || fail "$M_TMP"
-trap 'rm -rf "${KEYTMP:-}" "${PREV:-}" "${GNUPGTMP:-}"' EXIT
+trap 'rm -rf "${KEYTMP:-}" "${PREV:-}" "${PREV_KEY:-}" "${GNUPGTMP:-}"' EXIT
 PREV=$(mktemp) || fail "$M_TMP"
+PREV_KEY=$(mktemp) || fail "$M_TMP"
 GNUPGTMP=$(mktemp -d) || fail "$M_TMP"
 HAD_LIST=0
 if [ -f "$LIST" ]; then
   cp -p "$LIST" "$PREV" || fail "$(printf "$M_SAVE_LIST" "$LIST")"
   HAD_LIST=1
 fi
-undo_list() { if [ "$HAD_LIST" = 1 ]; then cp -p "$PREV" "$LIST"; else rm -f "$LIST"; fi; }
+HAD_KEY=0
+if [ -f "$KEYRING" ]; then
+  cp -p "$KEYRING" "$PREV_KEY" || fail "$(printf "$M_SAVE_LIST" "$KEYRING")"
+  HAD_KEY=1
+fi
+undo_list() {
+  if [ "$HAD_LIST" = 1 ]; then cp -p "$PREV" "$LIST"; else rm -f "$LIST"; fi
+  if [ "$HAD_KEY" = 1 ]; then cp -p "$PREV_KEY" "$KEYRING"; else rm -f "$KEYRING"; fi
+}
 
 ensure_downloader() {
   if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
@@ -455,12 +491,13 @@ echo "$M_DONE"
 /// Script (bash) que instala o Liquorix no Debian/Ubuntu, no mesmo molde do XanMod:
 /// etapas visíveis, chave conferida pela impressão digital da chave PRINCIPAL e
 /// exportada sozinha para o chaveiro, e o repositório desfeito se qualquer passo falhar.
-pub fn liquorix_install_script(codename: &str, distro_name: &str, keyring_dir: &str, list_path: &str) -> Result<String, String> {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{1,30}$").expect("regex"));
-    if !re.is_match(codename) {
-        return Err(format!("codinome inválido: {codename:?}"));
-    }
+pub fn liquorix_install_script(
+    codename: &str,
+    distro_name: &str,
+    keyring_dir: &str,
+    list_path: &str,
+) -> Result<String, String> {
+    validate_codename(codename)?;
     let values: Vec<(&str, String)> = vec![
         ("@CODENAME@", codename.to_owned()),
         ("@DISTRO@", distro_name.to_owned()),
@@ -498,11 +535,7 @@ pub fn liquorix_install_script(codename: &str, distro_name: &str, keyring_dir: &
         ("@M_INSTALL_FAIL@", tr("Installing %s failed (apt-get, code %s). The Liquorix repository was undone; no kernel was installed. See the messages above.")),
         ("@M_DONE@", tr("✓ Liquorix installed successfully. Reboot and choose the kernel in GRUB. The current kernel was not removed.")),
     ];
-    let mut script = LIQUORIX_SCRIPT.to_owned();
-    for (marker, value) in values {
-        script = script.replace(marker, &shell_quote(&value));
-    }
-    Ok(script)
+    Ok(render_script(LIQUORIX_SCRIPT, &values))
 }
 
 // ------------------------------------------------------------ Debian backports
@@ -587,12 +620,12 @@ echo "$M_DONE"
 /// Script (bash, como root) que instala o kernel mais novo do próprio Debian pelo `<codinome>-backports`
 /// (repositório OFICIAL, assinado com a chave do Debian: não entra chave de terceiros). Habilita o
 /// repositório só se ainda não estiver, simula antes de instalar, e desfaz o que criou se algo falhar.
-pub fn debian_backports_script(codename: &str, apt_dir: &str, keyring: &str) -> Result<String, String> {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{1,30}$").expect("regex"));
-    if !re.is_match(codename) {
-        return Err(format!("codinome inválido: {codename:?}"));
-    }
+pub fn debian_backports_script(
+    codename: &str,
+    apt_dir: &str,
+    keyring: &str,
+) -> Result<String, String> {
+    validate_codename(codename)?;
     let values: Vec<(&str, String)> = vec![
         ("@CODENAME@", codename.to_owned()),
         ("@APT_DIR@", apt_dir.to_owned()),
@@ -611,11 +644,7 @@ pub fn debian_backports_script(codename: &str, apt_dir: &str, keyring: &str) -> 
         ("@M_INSTALL_FAIL@", tr("Installing the kernel failed (apt-get, code %s). What this script enabled was undone; see the messages above.")),
         ("@M_DONE@", tr("✓ Newer Debian kernel installed. Reboot and choose it in GRUB. The current kernel was not removed.")),
     ];
-    let mut script = BACKPORTS_SCRIPT.to_owned();
-    for (marker, value) in values {
-        script = script.replace(marker, &shell_quote(&value));
-    }
-    Ok(script)
+    Ok(render_script(BACKPORTS_SCRIPT, &values))
 }
 
 #[cfg(test)]
@@ -630,8 +659,17 @@ mod tests {
     // ---- scripts de atualização e GRUB
 
     fn bash_ok(script: &str) {
-        let out = Command::new("bash").arg("-n").arg("-c").arg(script).output().expect("bash");
-        assert!(out.status.success(), "sintaxe inválida:\n{script}\n{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("bash")
+            .arg("-n")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("bash");
+        assert!(
+            out.status.success(),
+            "sintaxe inválida:\n{script}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
@@ -641,7 +679,15 @@ mod tests {
             bash_ok(&download_updates_script(backend).unwrap());
         }
         bash_ok(&set_default_debian_script("6.8.0-31-generic"));
-        bash_ok(&xanmod_install_script("noble", "Ubuntu 24.04", XANMOD_KEYRING_DIR, XANMOD_LIST_PATH).unwrap());
+        bash_ok(
+            &xanmod_install_script(
+                "noble",
+                "Ubuntu 24.04",
+                XANMOD_KEYRING_DIR,
+                XANMOD_LIST_PATH,
+            )
+            .unwrap(),
+        );
     }
 
     #[test]
@@ -652,8 +698,12 @@ mod tests {
 
     #[test]
     fn fedora_usa_aspas_nos_globs() {
-        assert!(check_updates_script(Backend::Fedora).unwrap().contains("'kernel*'"));
-        assert!(download_updates_script(Backend::Fedora).unwrap().contains("--downloadonly"));
+        assert!(check_updates_script(Backend::Fedora)
+            .unwrap()
+            .contains("'kernel*'"));
+        assert!(download_updates_script(Backend::Fedora)
+            .unwrap()
+            .contains("--downloadonly"));
     }
 
     #[test]
@@ -662,8 +712,16 @@ mod tests {
         let script = check_updates_script(Backend::Debian).unwrap();
         assert!(script.starts_with("apt-get update -qq || exit 1;"));
         let dir = scratch("dbg");
-        write_stub(&dir, "apt-get", "#!/bin/bash\necho 'E: sem rede'; exit 100\n");
-        write_stub(&dir, "apt", "#!/bin/bash\necho 'linux-image-x/noble 1 amd64'\n");
+        write_stub(
+            &dir,
+            "apt-get",
+            "#!/bin/bash\necho 'E: sem rede'; exit 100\n",
+        );
+        write_stub(
+            &dir,
+            "apt",
+            "#!/bin/bash\necho 'linux-image-x/noble 1 amd64'\n",
+        );
         let out = run_with_path(&script, &dir, &[]);
         assert_eq!(out.0, 1, "a falha tem que aparecer como falha");
     }
@@ -682,12 +740,24 @@ mod tests {
         let (code, out) = run_with_path(&script, &dir, &[]);
         assert_eq!(code, 0);
         assert!(out.contains("No kernel update available."));
+        // Metapacote XanMod também deve aparecer como atualização de kernel.
+        write_stub(
+            &dir,
+            "apt",
+            "#!/bin/bash\nprintf 'linux-xanmod-x64v3/releases 6.12.10 amd64 [upgradable]\\n'\n",
+        );
+        let (code, out) = run_with_path(&script, &dir, &[]);
+        assert_eq!(code, 100);
+        assert!(out.contains("linux-xanmod-x64v3"));
     }
 
     #[test]
     fn arch_nao_atualiza_o_sistema_para_consultar() {
         let script = check_updates_script(Backend::Arch).unwrap();
-        assert!(!script.contains("pacman -Sy"), "consultar não pode sincronizar nem atualizar");
+        assert!(
+            !script.contains("pacman -Sy"),
+            "consultar não pode sincronizar nem atualizar"
+        );
         // Sem `checkupdates`: diz como proceder e sai com erro.
         let dir = scratch("arch1");
         let (code, out) = run_with_path(&script, &dir, &["sem-checkupdates"]);
@@ -697,14 +767,34 @@ mod tests {
         write_stub(&dir, "checkupdates", "#!/bin/bash\nprintf 'linux-zen 6.9-1 -> 6.10-1\\nlinux-firmware 1 -> 2\\nbash 5 -> 6\\n'\n");
         let (code, out) = run_with_path(&script, &dir, &[]);
         assert_eq!(code, 100);
-        assert!(out.contains("linux-zen") && !out.contains("linux-firmware") && !out.contains("bash"));
+        assert!(
+            out.contains("linux-zen") && !out.contains("linux-firmware") && !out.contains("bash")
+        );
+        // Código 2 do `checkupdates` significa "sem atualizações" (não é erro).
+        write_stub(&dir, "checkupdates", "#!/bin/bash\nexit 2\n");
+        let (code, out) = run_with_path(&script, &dir, &[]);
+        assert_eq!(code, 0);
+        assert!(out.contains("No kernel update available."));
+        // Erro real do `checkupdates` (código 1) não pode virar sucesso falso.
+        write_stub(
+            &dir,
+            "checkupdates",
+            "#!/bin/bash\necho 'error: failed retrieving file' >&2; exit 1\n",
+        );
+        let (code, out) = run_with_path(&script, &dir, &[]);
+        assert_eq!(code, 1);
+        assert!(out.contains("failed retrieving file"));
     }
 
     #[test]
     fn arch_atualiza_aur_e_variantes_que_a_lista_enumerada_perdia() {
         let script = check_updates_script(Backend::Arch).unwrap();
         let dir = scratch("arch2");
-        write_stub(&dir, "checkupdates", "#!/bin/bash\nprintf 'linux-zen-lts 1 -> 2\\nlinux-cachyos 1 -> 2\\n'\n");
+        write_stub(
+            &dir,
+            "checkupdates",
+            "#!/bin/bash\nprintf 'linux-zen-lts 1 -> 2\\nlinux-cachyos 1 -> 2\\n'\n",
+        );
         let (code, out) = run_with_path(&script, &dir, &[]);
         assert_eq!(code, 100);
         assert!(out.contains("linux-zen-lts") && out.contains("linux-cachyos"));
@@ -712,7 +802,10 @@ mod tests {
 
     #[test]
     fn arch_baixar_e_atualizar_o_sistema_inteiro() {
-        assert_eq!(download_updates_script(Backend::Arch).unwrap(), "pacman -Syu --noconfirm");
+        assert_eq!(
+            download_updates_script(Backend::Arch).unwrap(),
+            "pacman -Syu --noconfirm"
+        );
     }
 
     #[test]
@@ -722,17 +815,42 @@ mod tests {
         let root = dir.join("root");
         fs::create_dir_all(root.join("boot/grub")).unwrap();
         fs::create_dir_all(root.join("etc/default")).unwrap();
-        fs::write(root.join("boot/grub/grub.cfg"), "menuentry 'Ubuntu, with Linux 6.8.0-31-generic' {\n}\n").unwrap();
+        fs::write(
+            root.join("boot/grub/grub.cfg"),
+            "menuentry 'Ubuntu, with Linux 6.8.0-31-generic' {\n}\n",
+        )
+        .unwrap();
         fs::write(root.join("etc/default/grub"), "GRUB_DEFAULT=0\n").unwrap();
         let script = set_default_debian_script("9.9.9-1-nao-existe")
-            .replace("/boot/grub/grub.cfg", &root.join("boot/grub/grub.cfg").display().to_string())
-            .replace("/etc/default/grub", &root.join("etc/default/grub").display().to_string());
-        write_stub(&dir, "update-grub", "#!/bin/bash\necho update-grub >> \"$CALLS\"\n");
-        write_stub(&dir, "grub-set-default", "#!/bin/bash\necho \"grub-set-default $*\" >> \"$CALLS\"\n");
+            .replace(
+                "/boot/grub/grub.cfg",
+                &root.join("boot/grub/grub.cfg").display().to_string(),
+            )
+            .replace(
+                "/etc/default/grub",
+                &root.join("etc/default/grub").display().to_string(),
+            );
+        write_stub(
+            &dir,
+            "update-grub",
+            "#!/bin/bash\necho update-grub >> \"$CALLS\"\n",
+        );
+        write_stub(
+            &dir,
+            "grub-set-default",
+            "#!/bin/bash\necho \"grub-set-default $*\" >> \"$CALLS\"\n",
+        );
         let (code, out) = run_with_path(&script, &dir, &[]);
         assert_eq!(code, 1);
-        assert!(out.contains("No GRUB entry found for version 9.9.9-1-nao-existe."), "{out}");
-        assert_eq!(fs::read_to_string(root.join("etc/default/grub")).unwrap(), "GRUB_DEFAULT=0\n", "o /etc não pode ser tocado");
+        assert!(
+            out.contains("No GRUB entry found for version 9.9.9-1-nao-existe."),
+            "{out}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/default/grub")).unwrap(),
+            "GRUB_DEFAULT=0\n",
+            "o /etc não pode ser tocado"
+        );
         assert!(!dir.join("calls.txt").exists());
     }
 
@@ -745,15 +863,35 @@ mod tests {
         fs::write(root.join("boot/grub/grub.cfg"), "menuentry 'Ubuntu, with Linux 6.8.0-31-generic' --class ubuntu {\n}\nmenuentry 'Ubuntu, with Linux 6.8.0-40-generic' {\n}\n").unwrap();
         fs::write(root.join("etc/default/grub"), "GRUB_DEFAULT=0\n").unwrap();
         let script = set_default_debian_script("6.8.0-31-generic")
-            .replace("/boot/grub/grub.cfg", &root.join("boot/grub/grub.cfg").display().to_string())
-            .replace("/etc/default/grub", &root.join("etc/default/grub").display().to_string());
-        write_stub(&dir, "update-grub", "#!/bin/bash\necho update-grub >> \"$CALLS\"\n");
-        write_stub(&dir, "grub-set-default", "#!/bin/bash\necho \"grub-set-default $*\" >> \"$CALLS\"\n");
+            .replace(
+                "/boot/grub/grub.cfg",
+                &root.join("boot/grub/grub.cfg").display().to_string(),
+            )
+            .replace(
+                "/etc/default/grub",
+                &root.join("etc/default/grub").display().to_string(),
+            );
+        write_stub(
+            &dir,
+            "update-grub",
+            "#!/bin/bash\necho update-grub >> \"$CALLS\"\n",
+        );
+        write_stub(
+            &dir,
+            "grub-set-default",
+            "#!/bin/bash\necho \"grub-set-default $*\" >> \"$CALLS\"\n",
+        );
         let (code, out) = run_with_path(&script, &dir, &[]);
         assert_eq!(code, 0, "{out}");
-        assert_eq!(fs::read_to_string(root.join("etc/default/grub")).unwrap(), "GRUB_DEFAULT=saved\n");
+        assert_eq!(
+            fs::read_to_string(root.join("etc/default/grub")).unwrap(),
+            "GRUB_DEFAULT=saved\n"
+        );
         let calls = fs::read_to_string(dir.join("calls.txt")).unwrap();
-        assert!(calls.contains("grub-set-default Ubuntu, with Linux 6.8.0-31-generic"), "{calls}");
+        assert!(
+            calls.contains("grub-set-default Ubuntu, with Linux 6.8.0-31-generic"),
+            "{calls}"
+        );
         assert!(calls.contains("update-grub"));
         assert!(out.contains("Default set: Ubuntu, with Linux 6.8.0-31-generic"));
     }
@@ -762,7 +900,11 @@ mod tests {
     fn grub_versao_com_caracteres_de_regex_e_tratada_como_texto() {
         // `grep -F`: o `+` de uma versão não pode virar operador de repetição.
         let script = set_default_debian_script("6.12.1+rc1-1.x");
-        assert!(script.contains("version='6.12.1+rc1-1.x'") || script.contains("version=6.12.1+rc1-1.x") || script.contains("version='6.12.1+rc1-1.x'"));
+        assert!(
+            script.contains("version='6.12.1+rc1-1.x'")
+                || script.contains("version=6.12.1+rc1-1.x")
+                || script.contains("version='6.12.1+rc1-1.x'")
+        );
         assert!(script.contains("grep -F --"));
     }
 
@@ -771,7 +913,11 @@ mod tests {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("frank-core-{tag}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+        let dir = std::env::temp_dir().join(format!(
+            "frank-core-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -790,7 +936,11 @@ mod tests {
         let bin = dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
         // Esconde os binários reais que o script consultaria, para o teste não depender da máquina.
-        let mut path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let mut path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         if flags.contains(&"sem-checkupdates") {
             path = format!("{}:/usr/bin:/bin", bin.display());
         }
@@ -801,7 +951,11 @@ mod tests {
             .env("CALLS", dir.join("calls.txt"))
             .output()
             .expect("bash");
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         (out.status.code().unwrap_or(-1), text)
     }
 
@@ -848,18 +1002,41 @@ fi
     impl Xan {
         fn new() -> Self {
             let dir = scratch("xan");
-            for (name, body) in [("curl", CURL), ("gpg", GPG), ("apt-get", APT_GET), ("apt-cache", APT_CACHE)] {
+            for (name, body) in [
+                ("curl", CURL),
+                ("gpg", GPG),
+                ("apt-get", APT_GET),
+                ("apt-cache", APT_CACHE),
+            ] {
                 write_stub(&dir, name, body);
             }
             fs::write(dir.join("calls.txt"), "").unwrap();
-            Self { keyring_dir: dir.join("keyrings"), list: dir.join("xanmod-release.list"), dir }
+            Self {
+                keyring_dir: dir.join("keyrings"),
+                list: dir.join("xanmod-release.list"),
+                dir,
+            }
         }
 
         fn run(&self, codename: &str, env: &[(&str, &str)]) -> (i32, String) {
-            let script = xanmod_install_script(codename, "Ubuntu 26.04.1 LTS", self.keyring_dir.to_str().unwrap(), self.list.to_str().unwrap()).unwrap();
+            let script = xanmod_install_script(
+                codename,
+                "Ubuntu 26.04.1 LTS",
+                self.keyring_dir.to_str().unwrap(),
+                self.list.to_str().unwrap(),
+            )
+            .unwrap();
             let mut cmd = Command::new("bash");
-            cmd.arg("-c").arg(script)
-                .env("PATH", format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap()))
+            cmd.arg("-c")
+                .arg(script)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        self.dir.join("bin").display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                )
                 .env("CALLS", self.dir.join("calls.txt"))
                 .env("LANG", "pt_BR.UTF-8")
                 .env_remove("LC_ALL");
@@ -867,11 +1044,18 @@ fi
                 cmd.env(k, v);
             }
             let out = cmd.output().unwrap();
-            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
         }
 
         fn calls(&self) -> Vec<String> {
-            fs::read_to_string(self.dir.join("calls.txt")).unwrap().lines().map(str::to_owned).collect()
+            fs::read_to_string(self.dir.join("calls.txt"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
         }
 
         fn called(&self, prefix: &str) -> bool {
@@ -896,7 +1080,11 @@ fi
     fn xanmod_ordem_das_etapas_e_pacote_certo() {
         let x = Xan::new();
         x.run("resolute", &[]);
-        let apt: Vec<String> = x.calls().into_iter().filter(|c| c.starts_with("apt-get")).collect();
+        let apt: Vec<String> = x
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("apt-get"))
+            .collect();
         assert_eq!(apt[0], "apt-get update");
         assert_eq!(apt[1], "apt-get install -y linux-xanmod-x64v3");
         assert!(x.calls()[0].starts_with("curl"));
@@ -906,7 +1094,15 @@ fi
     #[test]
     fn xanmod_etapas_aparecem_no_log() {
         let (_, out) = Xan::new().run("resolute", &[]);
-        for etapa in ["Detecting the distribution", "Downloading the XanMod repository key", "Checking the key fingerprint", "Configuring the XanMod repository", "Updating the package lists", "Checking package linux-xanmod-x64v3", "Installing XanMod"] {
+        for etapa in [
+            "Detecting the distribution",
+            "Downloading the XanMod repository key",
+            "Checking the key fingerprint",
+            "Configuring the XanMod repository",
+            "Updating the package lists",
+            "Checking package linux-xanmod-x64v3",
+            "Installing XanMod",
+        ] {
             assert!(out.contains(etapa), "faltou: {etapa}");
         }
     }
@@ -915,8 +1111,18 @@ fi
     fn xanmod_download_com_timeouts_e_sem_silenciar_erros() {
         let x = Xan::new();
         x.run("resolute", &[]);
-        let curl = x.calls().into_iter().find(|c| c.starts_with("curl")).unwrap();
-        for trecho in ["-4", "-fsSL", "--connect-timeout 15", "--max-time 60", "https://dl.xanmod.org/archive.key"] {
+        let curl = x
+            .calls()
+            .into_iter()
+            .find(|c| c.starts_with("curl"))
+            .unwrap();
+        for trecho in [
+            "-4",
+            "-fsSL",
+            "--connect-timeout 15",
+            "--max-time 60",
+            "https://dl.xanmod.org/archive.key",
+        ] {
             assert!(curl.contains(trecho), "{curl}");
         }
     }
@@ -950,7 +1156,11 @@ fi
         fs::write(x.keyring_dir.join("xanmod-archive-keyring.gpg"), "antigo").unwrap();
         let (code, out) = x.run("resolute", &[]);
         assert_eq!(code, 0, "{out}");
-        let dearmor = x.calls().into_iter().find(|c| c.contains("--dearmor")).unwrap();
+        let dearmor = x
+            .calls()
+            .into_iter()
+            .find(|c| c.contains("--dearmor"))
+            .unwrap();
         assert!(dearmor.contains("--batch") && dearmor.contains("--yes"));
     }
 
@@ -984,7 +1194,11 @@ fi
     fn xanmod_consulta_do_pacote_nao_depende_do_idioma() {
         let x = Xan::new();
         x.run("resolute", &[]);
-        let consulta = x.calls().into_iter().find(|c| c.starts_with("apt-cache")).unwrap();
+        let consulta = x
+            .calls()
+            .into_iter()
+            .find(|c| c.starts_with("apt-cache"))
+            .unwrap();
         assert!(consulta.contains("LC_ALL=C"));
     }
 
@@ -995,9 +1209,15 @@ fi
         assert_eq!(code, 1);
         assert!(out.contains("Installing linux-xanmod-x64v3 failed"));
         assert!(!out.contains("✓ XanMod installed"));
-        assert!(!x.list.exists(), "o repositório ficou em disco apesar da falha");
+        assert!(
+            !x.list.exists(),
+            "o repositório ficou em disco apesar da falha"
+        );
         assert!(out.contains("The XanMod repository was undone"));
-        assert!(out.contains("(apt-get, code 100)"), "o código real, não o da negação: {out}");
+        assert!(
+            out.contains("(apt-get, code 100)"),
+            "o código real, não o da negação: {out}"
+        );
 
         let anterior = "deb [signed-by=/x] http://deb.xanmod.org antigo main\n";
         fs::write(&x.list, anterior).unwrap();
@@ -1007,20 +1227,37 @@ fi
 
     #[test]
     fn xanmod_todo_caminho_de_falha_desfaz_o_repositorio() {
-        for (nome, env) in [("update", ("STUB_UPDATE_FAIL", "1")), ("pacote", ("STUB_CAND", "none")), ("instalacao", ("STUB_INSTALL_FAIL", "1"))] {
+        for (nome, env) in [
+            ("update", ("STUB_UPDATE_FAIL", "1")),
+            ("pacote", ("STUB_CAND", "none")),
+            ("instalacao", ("STUB_INSTALL_FAIL", "1")),
+        ] {
             let x = Xan::new();
             let (code, _) = x.run("resolute", &[env]);
             assert_eq!(code, 1, "{nome}");
             assert!(!x.list.exists(), "{nome} deixou o repositório no disco");
+            assert!(
+                !x.keyring_dir.join("xanmod-archive-keyring.gpg").exists(),
+                "{nome} deixou o chaveiro no disco"
+            );
         }
     }
 
     #[test]
     fn xanmod_nao_troca_para_realtime_nem_remove_kernel() {
-        let script = xanmod_install_script("resolute", "Ubuntu", XANMOD_KEYRING_DIR, XANMOD_LIST_PATH).unwrap();
+        let script =
+            xanmod_install_script("resolute", "Ubuntu", XANMOD_KEYRING_DIR, XANMOD_LIST_PATH)
+                .unwrap();
         assert!(script.contains("PKG=linux-xanmod-x64v3"));
         assert!(!script.contains("xanmod-rt"));
-        for proibido in ["purge", "autoremove", "remove ", "rm -rf", "dpkg -r", "releases"] {
+        for proibido in [
+            "purge",
+            "autoremove",
+            "remove ",
+            "rm -rf",
+            "dpkg -r",
+            "releases",
+        ] {
             assert!(!script.contains(proibido), "{proibido}");
         }
     }
@@ -1028,7 +1265,10 @@ fi
     #[test]
     fn xanmod_codinome_malicioso_e_recusado() {
         for ruim in ["", "a", "x; rm -rf /", "UPPER", "noble\nfoo", "../x", "a b"] {
-            assert!(xanmod_install_script(ruim, "D", XANMOD_KEYRING_DIR, XANMOD_LIST_PATH).is_err(), "{ruim:?}");
+            assert!(
+                xanmod_install_script(ruim, "D", XANMOD_KEYRING_DIR, XANMOD_LIST_PATH).is_err(),
+                "{ruim:?}"
+            );
         }
     }
 
@@ -1072,34 +1312,68 @@ fi
     impl Lqx {
         fn new() -> Self {
             let dir = scratch("lqx");
-            for (name, body) in [("curl", CURL), ("gpg", LQX_GPG), ("apt-get", APT_GET), ("apt-cache", LQX_APT_CACHE)] {
+            for (name, body) in [
+                ("curl", CURL),
+                ("gpg", LQX_GPG),
+                ("apt-get", APT_GET),
+                ("apt-cache", LQX_APT_CACHE),
+            ] {
                 write_stub(&dir, name, body);
             }
             write_stub(&dir, "gpgconf", "#!/bin/bash\nexit 0\n");
             fs::write(dir.join("calls.txt"), "").unwrap();
-            Self { keyring_dir: dir.join("keyrings"), list: dir.join("liquorix.list"), dir }
+            Self {
+                keyring_dir: dir.join("keyrings"),
+                list: dir.join("liquorix.list"),
+                dir,
+            }
         }
 
         fn script(&self) -> String {
-            liquorix_install_script("trixie", "Debian GNU/Linux 13 (trixie)", self.keyring_dir.to_str().unwrap(), self.list.to_str().unwrap()).unwrap()
+            liquorix_install_script(
+                "trixie",
+                "Debian GNU/Linux 13 (trixie)",
+                self.keyring_dir.to_str().unwrap(),
+                self.list.to_str().unwrap(),
+            )
+            .unwrap()
         }
 
         fn run_with(&self, path: String, env: &[(&str, &str)]) -> (i32, String) {
             let mut cmd = Command::new("bash");
-            cmd.arg("-c").arg(self.script()).env("PATH", path).env("CALLS", self.dir.join("calls.txt")).env("LANG", "pt_BR.UTF-8").env_remove("LC_ALL");
+            cmd.arg("-c")
+                .arg(self.script())
+                .env("PATH", path)
+                .env("CALLS", self.dir.join("calls.txt"))
+                .env("LANG", "pt_BR.UTF-8")
+                .env_remove("LC_ALL");
             for (k, v) in env {
                 cmd.env(k, v);
             }
             let out = cmd.output().unwrap();
-            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
         }
 
         fn run(&self, env: &[(&str, &str)]) -> (i32, String) {
-            self.run_with(format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap()), env)
+            self.run_with(
+                format!(
+                    "{}:{}",
+                    self.dir.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+                env,
+            )
         }
 
         fn calls(&self) -> Vec<String> {
-            fs::read_to_string(self.dir.join("calls.txt")).unwrap().lines().map(str::to_owned).collect()
+            fs::read_to_string(self.dir.join("calls.txt"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
         }
     }
 
@@ -1109,23 +1383,40 @@ fi
         let (code, out) = l.run(&[]);
         assert_eq!(code, 0, "{out}");
         // O chaveiro do apt tem SÓ a chave RSA conferida, nunca o arquivo inteiro (que traz a DSA fraca).
-        assert_eq!(fs::read_to_string(l.keyring_dir.join("liquorix-archive-keyring.gpg")).unwrap(), "ONLY-THE-RSA-KEY");
+        assert_eq!(
+            fs::read_to_string(l.keyring_dir.join("liquorix-archive-keyring.gpg")).unwrap(),
+            "ONLY-THE-RSA-KEY"
+        );
         assert_eq!(
             fs::read_to_string(&l.list).unwrap(),
             format!("deb [signed-by={}/liquorix-archive-keyring.gpg] https://liquorix.net/debian trixie main\n", l.keyring_dir.display())
         );
         assert!(out.contains("✓ Liquorix installed successfully"));
-        let apt: Vec<String> = l.calls().into_iter().filter(|c| c.starts_with("apt-get")).collect();
+        let apt: Vec<String> = l
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("apt-get"))
+            .collect();
         assert_eq!(apt[0], "apt-get update");
-        assert_eq!(apt[1], "apt-get install -y linux-image-liquorix-amd64 linux-headers-liquorix-amd64");
+        assert_eq!(
+            apt[1],
+            "apt-get install -y linux-image-liquorix-amd64 linux-headers-liquorix-amd64"
+        );
     }
 
     #[test]
     fn liquorix_o_chaveiro_temporario_nao_e_o_do_usuario() {
         let l = Lqx::new();
         l.run(&[]);
-        let import = l.calls().into_iter().find(|c| c.contains("--import")).unwrap();
-        assert!(!import.contains("GNUPGHOME= "), "o import tem que usar um GNUPGHOME descartável: {import}");
+        let import = l
+            .calls()
+            .into_iter()
+            .find(|c| c.contains("--import"))
+            .unwrap();
+        assert!(
+            !import.contains("GNUPGHOME= "),
+            "o import tem que usar um GNUPGHOME descartável: {import}"
+        );
     }
 
     #[test]
@@ -1160,11 +1451,23 @@ fi
 
     #[test]
     fn liquorix_toda_falha_desfaz_o_repositorio() {
-        for (nome, env) in [("update", ("STUB_UPDATE_FAIL", "1")), ("imagem", ("STUB_MISSING_PKG", "linux-image-liquorix-amd64")), ("headers", ("STUB_MISSING_PKG", "linux-headers-liquorix-amd64")), ("instalacao", ("STUB_INSTALL_FAIL", "1"))] {
+        for (nome, env) in [
+            ("update", ("STUB_UPDATE_FAIL", "1")),
+            ("imagem", ("STUB_MISSING_PKG", "linux-image-liquorix-amd64")),
+            (
+                "headers",
+                ("STUB_MISSING_PKG", "linux-headers-liquorix-amd64"),
+            ),
+            ("instalacao", ("STUB_INSTALL_FAIL", "1")),
+        ] {
             let l = Lqx::new();
             let (code, out) = l.run(&[env]);
             assert_eq!(code, 1, "{nome}: {out}");
             assert!(!l.list.exists(), "{nome} deixou o repositório no disco");
+            assert!(
+                !l.keyring_dir.join("liquorix-archive-keyring.gpg").exists(),
+                "{nome} deixou o chaveiro no disco"
+            );
         }
     }
 
@@ -1190,8 +1493,18 @@ fi
 
     #[test]
     fn liquorix_nao_remove_nada_nem_usa_script_remoto() {
-        let script = liquorix_install_script("trixie", "Debian", XANMOD_KEYRING_DIR, LIQUORIX_LIST_PATH).unwrap();
-        for proibido in ["purge", "autoremove", "remove ", "rm -rf /", "| bash", "| sudo", "install-liquorix.sh"] {
+        let script =
+            liquorix_install_script("trixie", "Debian", XANMOD_KEYRING_DIR, LIQUORIX_LIST_PATH)
+                .unwrap();
+        for proibido in [
+            "purge",
+            "autoremove",
+            "remove ",
+            "rm -rf /",
+            "| bash",
+            "| sudo",
+            "install-liquorix.sh",
+        ] {
             assert!(!script.contains(proibido), "{proibido}");
         }
     }
@@ -1199,7 +1512,10 @@ fi
     #[test]
     fn liquorix_codinome_malicioso_e_recusado() {
         for ruim in ["", "a", "x; rm -rf /", "UPPER", "noble\nfoo", "../x", "a b"] {
-            assert!(liquorix_install_script(ruim, "D", XANMOD_KEYRING_DIR, LIQUORIX_LIST_PATH).is_err(), "{ruim:?}");
+            assert!(
+                liquorix_install_script(ruim, "D", XANMOD_KEYRING_DIR, LIQUORIX_LIST_PATH).is_err(),
+                "{ruim:?}"
+            );
         }
     }
 
@@ -1209,7 +1525,10 @@ fi
     fn path_without_downloaders(dir: &Path) -> String {
         let tools = dir.join("coreutils");
         fs::create_dir_all(&tools).unwrap();
-        for name in ["bash", "awk", "grep", "mktemp", "install", "cp", "rm", "chmod", "timeout", "cat", "sleep", "env", "sed", "head", "tr", "cut", "sh", "dirname"] {
+        for name in [
+            "bash", "awk", "grep", "mktemp", "install", "cp", "rm", "chmod", "timeout", "cat",
+            "sleep", "env", "sed", "head", "tr", "cut", "sh", "dirname",
+        ] {
             if let Ok(out) = Command::new("which").arg(name).output() {
                 let found = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                 if !found.is_empty() {
@@ -1246,8 +1565,14 @@ esac
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("installing curl"), "{out}");
         let calls = l.calls();
-        let install_curl = calls.iter().position(|c| c == "apt-get install -y curl ca-certificates").expect("instalou o curl");
-        let download = calls.iter().position(|c| c.starts_with("curl ")).expect("baixou a chave");
+        let install_curl = calls
+            .iter()
+            .position(|c| c == "apt-get install -y curl ca-certificates")
+            .expect("instalou o curl");
+        let download = calls
+            .iter()
+            .position(|c| c.starts_with("curl "))
+            .expect("baixou a chave");
         assert!(install_curl < download);
     }
 
@@ -1255,7 +1580,10 @@ esac
     fn liquorix_se_o_curl_nao_instalar_nada_muda() {
         let l = Lqx::new();
         setup_without_curl(&l);
-        let (code, out) = l.run_with(path_without_downloaders(&l.dir), &[("STUB_CURL_INSTALL_FAIL", "1")]);
+        let (code, out) = l.run_with(
+            path_without_downloaders(&l.dir),
+            &[("STUB_CURL_INSTALL_FAIL", "1")],
+        );
         assert_eq!(code, 1);
         assert!(out.contains("Could not install curl"));
         assert!(!l.list.exists());
@@ -1267,21 +1595,40 @@ esac
         let bin = x.dir.join("bin");
         fs::rename(bin.join("curl"), bin.join("curl.real")).unwrap();
         write_stub(&x.dir, "apt-get", APT_GET_INSTALLS_CURL);
-        let script = xanmod_install_script("trixie", "Debian", x.keyring_dir.to_str().unwrap(), x.list.to_str().unwrap()).unwrap();
+        let script = xanmod_install_script(
+            "trixie",
+            "Debian",
+            x.keyring_dir.to_str().unwrap(),
+            x.list.to_str().unwrap(),
+        )
+        .unwrap();
         let out = Command::new("bash")
-            .arg("-c").arg(script)
+            .arg("-c")
+            .arg(script)
             .env("PATH", path_without_downloaders(&x.dir))
             .env("CALLS", x.dir.join("calls.txt"))
             .env_remove("LC_ALL")
-            .output().unwrap();
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert_eq!(out.status.code(), Some(0), "{text}");
-        assert!(x.calls().iter().any(|c| c == "apt-get install -y curl ca-certificates"));
+        assert!(x
+            .calls()
+            .iter()
+            .any(|c| c == "apt-get install -y curl ca-certificates"));
     }
 
     #[test]
     fn todos_os_scripts_continuam_com_sintaxe_valida_com_liquorix() {
-        bash_ok(&liquorix_install_script("trixie", "Debian 13", XANMOD_KEYRING_DIR, LIQUORIX_LIST_PATH).unwrap());
+        bash_ok(
+            &liquorix_install_script(
+                "trixie",
+                "Debian 13",
+                XANMOD_KEYRING_DIR,
+                LIQUORIX_LIST_PATH,
+            )
+            .unwrap(),
+        );
     }
 
     // ---- Debian backports
@@ -1316,18 +1663,40 @@ esac
         }
 
         fn run(&self, env: &[(&str, &str)]) -> (i32, String) {
-            let script = debian_backports_script("trixie", self.apt.to_str().unwrap(), self.keyring.to_str().unwrap()).unwrap();
+            let script = debian_backports_script(
+                "trixie",
+                self.apt.to_str().unwrap(),
+                self.keyring.to_str().unwrap(),
+            )
+            .unwrap();
             let mut cmd = Command::new("bash");
-            cmd.arg("-c").arg(script).env("PATH", format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap())).env("CALLS", self.dir.join("calls.txt"));
+            cmd.arg("-c")
+                .arg(script)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        self.dir.join("bin").display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                )
+                .env("CALLS", self.dir.join("calls.txt"));
             for (k, v) in env {
                 cmd.env(k, v);
             }
             let out = cmd.output().unwrap();
-            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
         }
 
         fn calls(&self) -> Vec<String> {
-            fs::read_to_string(self.dir.join("calls.txt")).unwrap().lines().map(str::to_owned).collect()
+            fs::read_to_string(self.dir.join("calls.txt"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
         }
 
         fn list(&self) -> PathBuf {
@@ -1347,8 +1716,13 @@ esac
         );
         let calls = b.calls();
         assert_eq!(calls[0], "apt-get update");
-        assert!(calls[1].starts_with("apt-get -s -t trixie-backports install linux-image-amd64 linux-headers-amd64"));
-        assert_eq!(calls[2], "apt-get install -y -t trixie-backports linux-image-amd64 linux-headers-amd64");
+        assert!(calls[1].starts_with(
+            "apt-get -s -t trixie-backports install linux-image-amd64 linux-headers-amd64"
+        ));
+        assert_eq!(
+            calls[2],
+            "apt-get install -y -t trixie-backports linux-image-amd64 linux-headers-amd64"
+        );
         assert!(out.contains("✓ Newer Debian kernel installed"));
     }
 
@@ -1361,13 +1735,21 @@ esac
         assert_eq!(code, 1);
         assert!(out.contains("already enabled"), "{out}");
         assert!(!b.list().exists(), "não pode criar um segundo arquivo");
-        assert_eq!(fs::read_to_string(b.apt.join("sources.list.d/meu.list")).unwrap(), existente, "o do usuário fica como estava");
+        assert_eq!(
+            fs::read_to_string(b.apt.join("sources.list.d/meu.list")).unwrap(),
+            existente,
+            "o do usuário fica como estava"
+        );
     }
 
     #[test]
     fn backports_comentado_nao_conta_como_configurado() {
         let b = Bp::new();
-        fs::write(b.apt.join("sources.list"), "# deb http://deb.debian.org/debian trixie-backports main\n").unwrap();
+        fs::write(
+            b.apt.join("sources.list"),
+            "# deb http://deb.debian.org/debian trixie-backports main\n",
+        )
+        .unwrap();
         let (code, _) = b.run(&[]);
         assert_eq!(code, 0);
         assert!(b.list().exists());
@@ -1375,13 +1757,21 @@ esac
 
     #[test]
     fn backports_toda_falha_desfaz_o_que_criou() {
-        for (nome, env) in [("update", ("STUB_UPDATE_FAIL", "1")), ("simulacao", ("STUB_SIM_FAIL", "1")), ("nada-mais-novo", ("STUB_NOTHING_NEWER", "1")), ("instalacao", ("STUB_INSTALL_FAIL", "1"))] {
+        for (nome, env) in [
+            ("update", ("STUB_UPDATE_FAIL", "1")),
+            ("simulacao", ("STUB_SIM_FAIL", "1")),
+            ("nada-mais-novo", ("STUB_NOTHING_NEWER", "1")),
+            ("instalacao", ("STUB_INSTALL_FAIL", "1")),
+        ] {
             let b = Bp::new();
             let (code, out) = b.run(&[env]);
             assert_eq!(code, 1, "{nome}: {out}");
             assert!(!b.list().exists(), "{nome} deixou o repositório criado");
             if nome != "instalacao" {
-                assert!(!b.calls().iter().any(|c| c.starts_with("apt-get install")), "{nome}: não pode instalar");
+                assert!(
+                    !b.calls().iter().any(|c| c.starts_with("apt-get install")),
+                    "{nome}: não pode instalar"
+                );
             }
         }
     }
@@ -1400,11 +1790,24 @@ esac
     fn backports_script_valido_e_codinome_malicioso_recusado() {
         bash_ok(&debian_backports_script("trixie", "/etc/apt", DEBIAN_KEYRING).unwrap());
         for ruim in ["", "x; rm -rf /", "UPPER", "a b", "../x"] {
-            assert!(debian_backports_script(ruim, "/etc/apt", DEBIAN_KEYRING).is_err(), "{ruim:?}");
+            assert!(
+                debian_backports_script(ruim, "/etc/apt", DEBIAN_KEYRING).is_err(),
+                "{ruim:?}"
+            );
         }
         let script = debian_backports_script("trixie", "/etc/apt", DEBIAN_KEYRING).unwrap();
-        for proibido in ["purge", "autoremove", "apt-key", "--dearmor", "curl", "wget"] {
-            assert!(!script.contains(proibido), "{proibido}: o backports usa a chave que já existe no Debian");
+        for proibido in [
+            "purge",
+            "autoremove",
+            "apt-key",
+            "--dearmor",
+            "curl",
+            "wget",
+        ] {
+            assert!(
+                !script.contains(proibido),
+                "{proibido}: o backports usa a chave que já existe no Debian"
+            );
         }
     }
 }

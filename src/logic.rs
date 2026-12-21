@@ -34,8 +34,13 @@ pub const BLOCKED_WORDS: [&str; 13] = [
 /// Pacotes de kernel que as consultas do dnf pedem. UMA lista para a consulta
 /// principal e para a de reserva: com listas diferentes, `kernel-longterm` e
 /// `kernel-vanilla*` sumiam da aba toda vez que o cache do dnf estava vazio.
-pub const FEDORA_KERNEL_NAMES: [&str; 5] =
-    ["kernel", "kernel-core", "kernel-cachyos", "kernel-longterm", "kernel-vanilla*"];
+pub const FEDORA_KERNEL_NAMES: [&str; 5] = [
+    "kernel",
+    "kernel-core",
+    "kernel-cachyos*",
+    "kernel-longterm",
+    "kernel-vanilla*",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelEntry {
@@ -47,15 +52,39 @@ pub struct KernelEntry {
     pub package: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandFailureKind {
+    /// A normal kernel-removal precheck blocked the operation. The UI may offer
+    /// the separately confirmed forced-removal path for this specific result.
+    SafetyCheck,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandResult {
     pub status: i32,
     pub output: String,
+    pub failure_kind: Option<CommandFailureKind>,
 }
 
 impl CommandResult {
     pub fn new(status: i32, output: impl Into<String>) -> Self {
-        Self { status, output: output.into() }
+        Self {
+            status,
+            output: output.into(),
+            failure_kind: None,
+        }
+    }
+
+    pub fn safety_block(output: impl Into<String>) -> Self {
+        Self {
+            status: 1,
+            output: output.into(),
+            failure_kind: Some(CommandFailureKind::SafetyCheck),
+        }
+    }
+
+    pub fn is_safety_block(&self) -> bool {
+        self.failure_kind == Some(CommandFailureKind::SafetyCheck)
     }
 
     pub fn success(&self) -> bool {
@@ -81,11 +110,17 @@ pub struct RemovalVerdict {
 
 impl RemovalVerdict {
     fn yes() -> Self {
-        Self { allowed: true, reason: String::new() }
+        Self {
+            allowed: true,
+            reason: String::new(),
+        }
     }
 
     fn no(reason: impl Into<String>) -> Self {
-        Self { allowed: false, reason: reason.into() }
+        Self {
+            allowed: false,
+            reason: reason.into(),
+        }
     }
 }
 
@@ -339,7 +374,11 @@ pub fn kernel_matches_running(entry_version: &str, running: &str) -> bool {
     if a.len() == b.len() {
         return a == b;
     }
-    let (menor, maior) = if a.len() < b.len() { (&a, &b) } else { (&b, &a) };
+    let (menor, maior) = if a.len() < b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
     if maior[..menor.len()] != menor[..] {
         return false;
     }
@@ -358,9 +397,13 @@ pub fn parse_rpm_kernels(text: &str) -> Vec<KernelEntry> {
     let mut seen = HashSet::new();
     let mut kernels = Vec::new();
     for line in text.lines() {
-        let Some((name, version)) = line.split_once('\t') else { continue };
+        let Some((name, version)) = line.split_once('\t') else {
+            continue;
+        };
         let is_kernel_core = name == "kernel-core"
-            || (name.starts_with("kernel-") && name.ends_with("-core") && !name.contains("modules"));
+            || (name.starts_with("kernel-")
+                && name.ends_with("-core")
+                && !name.contains("modules"));
         if !is_kernel_core || !seen.insert(version.to_owned()) {
             continue;
         }
@@ -378,9 +421,15 @@ pub fn parse_rpm_kernels(text: &str) -> Vec<KernelEntry> {
         } else {
             "Additional kernel"
         };
-        kernels.push(KernelEntry { version: version.to_owned(), kind: kind.to_owned(), package: name.to_owned() });
+        kernels.push(KernelEntry {
+            version: version.to_owned(),
+            kind: kind.to_owned(),
+            package: name.to_owned(),
+        });
     }
-    kernels.sort_by(|l, r| (natural_key(&r.version), &r.package).cmp(&(natural_key(&l.version), &l.package)));
+    kernels.sort_by(|l, r| {
+        (natural_key(&r.version), &r.package).cmp(&(natural_key(&l.version), &l.package))
+    });
     kernels
 }
 
@@ -396,17 +445,27 @@ fn re_deb_image() -> &'static Regex {
 pub fn parse_dpkg_kernels(text: &str) -> Vec<KernelEntry> {
     let mut kernels = Vec::new();
     for line in text.lines() {
-        let Some((name, status)) = line.split_once('\t') else { continue };
+        let Some((name, status)) = line.split_once('\t') else {
+            continue;
+        };
         // O 3º campo do status é `installed`, `not-installed`, `config-files`...
         // Filtrar por substring pegava `not-installed`, que CONTÉM "installed".
         if status.split_whitespace().nth(2) != Some("installed") {
             continue;
         }
         let name = name.trim();
-        let Some(m) = re_deb_image().captures(name) else { continue }; // metapacotes não têm versão
-        kernels.push(KernelEntry { version: m[1].to_owned(), kind: deb_kind(name).to_owned(), package: name.to_owned() });
+        let Some(m) = re_deb_image().captures(name) else {
+            continue;
+        }; // metapacotes não têm versão
+        kernels.push(KernelEntry {
+            version: m[1].to_owned(),
+            kind: deb_kind(name).to_owned(),
+            package: name.to_owned(),
+        });
     }
-    kernels.sort_by(|l, r| (natural_key(&r.version), &r.package).cmp(&(natural_key(&l.version), &l.package)));
+    kernels.sort_by(|l, r| {
+        (natural_key(&r.version), &r.package).cmp(&(natural_key(&l.version), &l.package))
+    });
     kernels
 }
 
@@ -426,9 +485,15 @@ pub fn parse_dpkg_metapackages(text: &str) -> Vec<Meta> {
     let mut metas = Vec::new();
     for line in text.lines() {
         let mut parts = line.splitn(3, '\t');
-        let (Some(name), Some(status), Some(depends)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let (Some(name), Some(status), Some(depends)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
         let name = name.trim();
-        if status.split_whitespace().nth(2) != Some("installed") || !name.starts_with("linux-image-") || re_deb_image().is_match(name) {
+        if status.split_whitespace().nth(2) != Some("installed")
+            || !name.starts_with("linux-image-")
+            || re_deb_image().is_match(name)
+        {
             continue; // só os NÃO versionados
         }
         let targets: Vec<String> = depends
@@ -438,7 +503,10 @@ pub fn parse_dpkg_metapackages(text: &str) -> Vec<Meta> {
             .map(str::to_owned)
             .collect();
         if !targets.is_empty() {
-            metas.push(Meta { name: name.to_owned(), targets });
+            metas.push(Meta {
+                name: name.to_owned(),
+                targets,
+            });
         }
     }
     metas
@@ -447,7 +515,11 @@ pub fn parse_dpkg_metapackages(text: &str) -> Vec<Meta> {
 /// Se `entry` é o kernel que um metapacote acompanha, remover o pacote derruba o metapacote junto
 /// (o apt remove o que depende dele) e o sistema deixa de receber kernels novos.
 pub fn metapackage_blocker(entry: &KernelEntry, metas: &[Meta]) -> Option<String> {
-    let owners: Vec<&str> = metas.iter().filter(|m| m.targets.iter().any(|t| *t == entry.package)).map(|m| m.name.as_str()).collect();
+    let owners: Vec<&str> = metas
+        .iter()
+        .filter(|m| m.targets.iter().any(|t| *t == entry.package))
+        .map(|m| m.name.as_str())
+        .collect();
     if owners.is_empty() {
         return None;
     }
@@ -460,7 +532,13 @@ pub fn metapackage_blocker(entry: &KernelEntry, metas: &[Meta]) -> Option<String
 
 /// A regra de remoção COMPLETA: as quatro regras gerais e a dos metapacotes. A interface e o comando
 /// destrutivo chamam esta.
-pub fn check_kernel_removal_full(entry: &KernelEntry, running: &str, default: Option<&str>, installed: &[KernelEntry], metas: &[Meta]) -> RemovalVerdict {
+pub fn check_kernel_removal_full(
+    entry: &KernelEntry,
+    running: &str,
+    default: Option<&str>,
+    installed: &[KernelEntry],
+    metas: &[Meta],
+) -> RemovalVerdict {
     let verdict = check_kernel_removal(entry, running, default, installed);
     if !verdict.allowed {
         return verdict;
@@ -474,7 +552,16 @@ pub fn check_kernel_removal_full(entry: &KernelEntry, running: &str, default: Op
 /// Marcadores que, dentro do nome, indicam pacote que começa com `linux` mas
 /// NÃO é kernel bootável (`linux-firmware` entra em toda atualização).
 pub const ARCH_NOT_KERNEL: [&str; 11] = [
-    "-headers", "-api-headers", "-docs", "-doc", "-firmware", "-modules", "-dbg", "-debug", "-tools", "-perf",
+    "-headers",
+    "-api-headers",
+    "-docs",
+    "-doc",
+    "-firmware",
+    "-modules",
+    "-dbg",
+    "-debug",
+    "-tools",
+    "-perf",
     "-userspace",
 ];
 
@@ -534,7 +621,8 @@ pub fn parse_pacman_kernels(text: &str) -> Vec<KernelEntry> {
         });
     }
     kernels.sort_by(|l, r| {
-        (version_for_order(&r.version), &r.package).cmp(&(version_for_order(&l.version), &l.package))
+        (version_for_order(&r.version), &r.package)
+            .cmp(&(version_for_order(&l.version), &l.package))
     });
     kernels
 }
@@ -561,12 +649,21 @@ pub fn removal_candidates(rpm_list: &str, version: &str) -> Vec<String> {
 /// órfãos — mas só quando nenhum outro sabor da mesma base ainda depende dele.
 pub fn debian_packages_of(version: &str, names: &[String]) -> Vec<String> {
     let suffix = format!("-{version}");
-    let mut dele: Vec<String> = names.iter().filter(|n| n.starts_with("linux-") && n.ends_with(&suffix)).cloned().collect();
+    let mut dele: Vec<String> = names
+        .iter()
+        .filter(|n| n.starts_with("linux-") && n.ends_with(&suffix))
+        .cloned()
+        .collect();
     if !dele.is_empty() {
         if let Some((base, _)) = version.rsplit_once('-') {
-            let comuns = [format!("linux-headers-{base}"), format!("linux-headers-{base}-common")];
+            let comuns = [
+                format!("linux-headers-{base}"),
+                format!("linux-headers-{base}-common"),
+            ];
             let prefix = format!("linux-headers-{base}-");
-            let outros = names.iter().any(|n| n.starts_with(&prefix) && !dele.contains(n) && !comuns.contains(n));
+            let outros = names
+                .iter()
+                .any(|n| n.starts_with(&prefix) && !dele.contains(n) && !comuns.contains(n));
             if !outros {
                 for c in comuns {
                     if names.contains(&c) && !dele.contains(&c) {
@@ -588,7 +685,9 @@ pub fn filter_blocked(names: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for name in names {
         let lowered = name.to_lowercase();
-        let blocked = lowered.split(['-', '_', '.']).any(|token| BLOCKED_WORDS.contains(&token));
+        let blocked = lowered
+            .split(['-', '_', '.'])
+            .any(|token| BLOCKED_WORDS.contains(&token));
         if blocked {
             continue;
         }
@@ -629,7 +728,10 @@ pub fn parse_available_arch(output: &str) -> Vec<String> {
         .filter_map(|l| l.split(' ').next())
         .map(|first| first.rsplit('/').next().unwrap_or(first).to_owned())
         .collect();
-    filter_blocked(&names).into_iter().filter(|n| is_arch_kernel_package(n)).collect()
+    filter_blocked(&names)
+        .into_iter()
+        .filter(|n| is_arch_kernel_package(n))
+        .collect()
 }
 
 // ------------------------------------------------------------ apresentação dos pacotes
@@ -641,20 +743,35 @@ pub fn parse_available_arch(output: &str) -> Vec<String> {
 /// instalado igual aos outros. No Fedora/Debian a comparação é pela versão, porque o
 /// mesmo build aparece com mais de um nome (`kernel`/`kernel-core`,
 /// `linux-image-...`/`linux-image-unsigned-...`); no Arch, pelo nome do pacote.
-pub fn hide_installed(backend: Backend, available: Vec<String>, installed: &[KernelEntry]) -> Vec<String> {
+pub fn hide_installed(
+    backend: Backend,
+    available: Vec<String>,
+    installed: &[KernelEntry],
+) -> Vec<String> {
     match backend {
         Backend::Arch => {
             let names: HashSet<&str> = installed.iter().map(|k| k.package.as_str()).collect();
-            available.into_iter().filter(|package| !names.contains(package.as_str())).collect()
+            available
+                .into_iter()
+                .filter(|package| !names.contains(package.as_str()))
+                .collect()
         }
         Backend::Fedora | Backend::Debian => {
             let versions: HashSet<&str> = installed
                 .iter()
-                .map(|k| if backend == Backend::Fedora { rpm_version_without_arch(&k.version) } else { k.version.as_str() })
+                .map(|k| {
+                    if backend == Backend::Fedora {
+                        rpm_version_without_arch(&k.version)
+                    } else {
+                        k.version.as_str()
+                    }
+                })
                 .collect();
             available
                 .into_iter()
-                .filter(|package| !versions.contains(describe_package(backend, package).version.as_str()))
+                .filter(|package| {
+                    !versions.contains(describe_package(backend, package).version.as_str())
+                })
                 .collect()
         }
         _ => available,
@@ -681,7 +798,9 @@ pub struct PackageInfo {
     pub kind: String,
 }
 
-const RPM_ARCHES: [&str; 8] = ["x86_64", "aarch64", "noarch", "i686", "ppc64le", "s390x", "armv7hl", "riscv64"];
+const RPM_ARCHES: [&str; 8] = [
+    "x86_64", "aarch64", "noarch", "i686", "ppc64le", "s390x", "armv7hl", "riscv64",
+];
 
 /// Tipo do kernel pelo nome do pacote do Debian/Ubuntu. Os kernels modificados (XanMod, Liquorix,
 /// CachyOS) se reconhecem pelo sabor no nome; antes todos apareciam como "Kernel".
@@ -733,17 +852,36 @@ pub fn describe_package(backend: Backend, package: &str) -> PackageInfo {
             } else {
                 "Fedora"
             };
-            PackageInfo { name, version, arch: arch.to_owned(), kind: kind.to_owned() }
+            PackageInfo {
+                name,
+                version,
+                arch: arch.to_owned(),
+                kind: kind.to_owned(),
+            }
         }
         Backend::Debian => {
             let version = package
                 .strip_prefix("linux-image-unsigned-")
                 .or_else(|| package.strip_prefix("linux-image-"))
                 .unwrap_or("");
-            let name = package.strip_suffix(version).map(|n| n.trim_end_matches('-')).filter(|_| !version.is_empty()).unwrap_or(package);
-            PackageInfo { name: name.to_owned(), version: version.to_owned(), arch: String::new(), kind: deb_kind(package).to_owned() }
+            let name = package
+                .strip_suffix(version)
+                .map(|n| n.trim_end_matches('-'))
+                .filter(|_| !version.is_empty())
+                .unwrap_or(package);
+            PackageInfo {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                arch: String::new(),
+                kind: deb_kind(package).to_owned(),
+            }
         }
-        _ => PackageInfo { name: package.to_owned(), version: String::new(), arch: String::new(), kind: arch_kind(package).to_owned() },
+        _ => PackageInfo {
+            name: package.to_owned(),
+            version: String::new(),
+            arch: String::new(),
+            kind: arch_kind(package).to_owned(),
+        },
     }
 }
 
@@ -818,10 +956,20 @@ pub trait Fs {
 /// configuração anterior também tem GRUB — pegar o primeiro arquivo achado
 /// seria adivinhar.
 const ARCH_BOOTLOADER_FILES: [(&str, &[&str]); 4] = [
-    ("systemd-boot", &["/boot/loader/loader.conf", "/etc/kernel/cmdline"]),
+    (
+        "systemd-boot",
+        &["/boot/loader/loader.conf", "/etc/kernel/cmdline"],
+    ),
     ("grub", &["/etc/default/grub"]),
     ("refind", &["/boot/efi/loader.conf", "/boot/loader.conf"]),
-    ("limine", &["/boot/limine/limine.conf", "/boot/limine.cfg", "/boot/limine.conf"]),
+    (
+        "limine",
+        &[
+            "/boot/limine/limine.conf",
+            "/boot/limine.cfg",
+            "/boot/limine.conf",
+        ],
+    ),
 ];
 
 fn re_boot_version() -> &'static Regex {
@@ -842,7 +990,9 @@ pub fn detect_bootloader(fs: &dyn Fs) -> Option<&'static str> {
 }
 
 fn lines_of(fs: &dyn Fs, path: &str) -> Vec<String> {
-    fs.read(path).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default()
+    fs.read(path)
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// `default arch-*` / `default=arch-*` / `default_path: boot():...` → valor.
@@ -857,7 +1007,11 @@ pub fn value_of_config(lines: &[String], key: &str) -> Option<String> {
         for sep in ['=', ':', ' '] {
             let prefix = format!("{key}{sep}");
             if let Some(rest) = stripped.strip_prefix(&prefix) {
-                return Some(rest.trim().trim_matches(|c| c == '\'' || c == '"').to_owned());
+                return Some(
+                    rest.trim()
+                        .trim_matches(|c| c == '\'' || c == '"')
+                        .to_owned(),
+                );
             }
         }
     }
@@ -907,7 +1061,9 @@ fn systemd_boot_entry_versions(fs: &dyn Fs, default: &str) -> Vec<String> {
         if version.as_deref().map(str::is_empty).unwrap_or(true) {
             // Entrada escrita à mão: `<machine-id>-<versão>-<n>.conf`.
             let stem = name.trim_end_matches(".conf");
-            version = stem.split_once('-').and_then(|(_, rest)| rest.rsplit_once('-').map(|(v, _)| v.to_owned()));
+            version = stem
+                .split_once('-')
+                .and_then(|(_, rest)| rest.rsplit_once('-').map(|(v, _)| v.to_owned()));
         }
         if let Some(v) = version.filter(|v| !v.is_empty()) {
             versions.push(v);
@@ -925,7 +1081,11 @@ fn default_systemd_boot(fs: &dyn Fs) -> Option<String> {
         .or_else(|| value_of_config(&lines_of(fs, "/boot/loader/loader.conf"), "default"))
         .filter(|e| !e.is_empty())?;
     let versions = systemd_boot_entry_versions(fs, &entry);
-    if versions.len() == 1 { versions.into_iter().next() } else { None }
+    if versions.len() == 1 {
+        versions.into_iter().next()
+    } else {
+        None
+    }
 }
 
 /// `GRUB_DEFAULT` do `/etc/default/grub`. `saved` não é resolvido aqui: a
@@ -936,14 +1096,18 @@ fn default_grub(fs: &dyn Fs) -> Option<String> {
     if default.is_empty() || default.eq_ignore_ascii_case("saved") {
         return None;
     }
-    re_boot_version().captures(&default).map(|c| c[1].to_owned())
+    re_boot_version()
+        .captures(&default)
+        .map(|c| c[1].to_owned())
 }
 
 fn default_refind(fs: &dyn Fs) -> Option<String> {
     let default = value_of_config(&lines_of(fs, "/boot/efi/loader.conf"), "default")
         .or_else(|| value_of_config(&lines_of(fs, "/boot/loader.conf"), "default"))
         .filter(|d| !d.is_empty())?;
-    re_boot_version().captures(&default).map(|c| c[1].to_owned())
+    re_boot_version()
+        .captures(&default)
+        .map(|c| c[1].to_owned())
 }
 
 fn default_limine(fs: &dyn Fs) -> Option<String> {
@@ -954,7 +1118,9 @@ fn default_limine(fs: &dyn Fs) -> Option<String> {
     static EFI: OnceLock<Regex> = OnceLock::new();
     let efi = EFI.get_or_init(|| Regex::new(r"\.[Ee][Ff][Ii]\b").expect("regex"));
     for key in ["default_path", "default_entry"] {
-        let Some(value) = value_of_config(&lines, key).filter(|v| !v.is_empty()) else { continue };
+        let Some(value) = value_of_config(&lines, key).filter(|v| !v.is_empty()) else {
+            continue;
+        };
         // `default_path` aponta para um ARQUIVO (`limine-6.11.3.efi`), e o
         // `.efi` entraria na versão. Tira a extensão antes de extrair.
         let cleaned = efi.replace_all(&value, "");
@@ -968,7 +1134,9 @@ fn default_limine(fs: &dyn Fs) -> Option<String> {
 /// Kernel padrão do bootloader, no Arch, ou `None` se não der para saber.
 /// `None` é o estado honesto: a regra 3 simplesmente não se aplica.
 pub fn default_arch(fs: &dyn Fs) -> (Option<&'static str>, Option<String>) {
-    let Some(bootloader) = detect_bootloader(fs) else { return (None, None) };
+    let Some(bootloader) = detect_bootloader(fs) else {
+        return (None, None);
+    };
     let default = match bootloader {
         "systemd-boot" => default_systemd_boot(fs),
         "grub" => default_grub(fs),
@@ -1007,7 +1175,10 @@ pub fn check_kernel_removal(
         ));
     }
     if kernel_matches_running(&entry.version, running) {
-        return RemovalVerdict::no(trf("This is the kernel that is running right now (%s).", &[&running]));
+        return RemovalVerdict::no(trf(
+            "This is the kernel that is running right now (%s).",
+            &[&running],
+        ));
     }
     if let Some(default) = default {
         if !default.is_empty() && kernel_matches_running(&entry.version, default) {
@@ -1019,7 +1190,10 @@ pub fn check_kernel_removal(
     // Compara por VERSÃO, não por nome: no Fedora todos são `kernel-core`. E se
     // a entrada não está na varredura, conta como sobrevivente (lado que preserva).
     let present = installed.iter().any(|k| k.version == entry.version);
-    let mut remaining = installed.iter().filter(|k| k.version != entry.version).count();
+    let mut remaining = installed
+        .iter()
+        .filter(|k| k.version != entry.version)
+        .count();
     if !present {
         remaining += 1;
     }
@@ -1048,12 +1222,18 @@ pub fn confirm_removal(
         Ok(list) => list,
         Err(_) => {
             let warning = tr("The command succeeded, but I could not re-read the installed kernels to confirm the removal.");
-            return CommandResult::new(result.status, format!("{}\n{warning}", result.output).trim());
+            return CommandResult::new(
+                result.status,
+                format!("{}\n{warning}", result.output).trim(),
+            );
         }
     };
     let packages: HashSet<&str> = remaining.iter().map(|k| k.package.as_str()).collect();
-    let still_there: BTreeSet<&str> =
-        targeted.iter().filter(|p| !p.is_empty() && packages.contains(p.as_str())).map(String::as_str).collect();
+    let still_there: BTreeSet<&str> = targeted
+        .iter()
+        .filter(|p| !p.is_empty() && packages.contains(p.as_str()))
+        .map(String::as_str)
+        .collect();
     if !still_there.is_empty() {
         let names = still_there.into_iter().collect::<Vec<_>>().join(", ");
         return CommandResult::new(
@@ -1066,7 +1246,11 @@ pub fn confirm_removal(
         );
     }
     // No Fedora o nome não discrimina; a VERSÃO é o único resto de informação.
-    if !entry.package.is_empty() && remaining.iter().any(|k| k.package == entry.package && k.version == entry.version) {
+    if !entry.package.is_empty()
+        && remaining
+            .iter()
+            .any(|k| k.package == entry.package && k.version == entry.version)
+    {
         return CommandResult::new(
             1,
             format!(
@@ -1087,7 +1271,14 @@ pub fn confirm_removal(
 /// comando, e estourá-lo no meio do dpkg deixa pacote pela metade.
 pub const APT_LOCK_WAIT: u32 = 45;
 
-const APT_ONLY_SIMULATES: [&str; 6] = ["-s", "--simulate", "--just-print", "--dry-run", "--recon", "--no-act"];
+const APT_ONLY_SIMULATES: [&str; 6] = [
+    "-s",
+    "--simulate",
+    "--just-print",
+    "--dry-run",
+    "--recon",
+    "--no-act",
+];
 
 /// Acrescenta `-o DPkg::Lock::Timeout=N` aos `apt-get` que escrevem. Não vale
 /// para `apt-get update` (ele trava no lock de `/var/lib/apt/lists` e ignora a
@@ -1095,14 +1286,24 @@ const APT_ONLY_SIMULATES: [&str; 6] = ["-s", "--simulate", "--just-print", "--dr
 pub fn with_apt_lock_wait(command: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"\bapt-get((?:\s+-\S+)*)\s+(install|remove|purge|upgrade|dist-upgrade|autoremove)\b").expect("regex")
+        Regex::new(
+            r"\bapt-get((?:\s+-\S+)*)\s+(install|remove|purge|upgrade|dist-upgrade|autoremove)\b",
+        )
+        .expect("regex")
     });
     re.replace_all(command, |caps: &regex::Captures| {
         let opts = &caps[1];
-        if command.contains("Lock::Timeout") || opts.split_whitespace().any(|f| APT_ONLY_SIMULATES.contains(&f)) {
+        if command.contains("Lock::Timeout")
+            || opts
+                .split_whitespace()
+                .any(|f| APT_ONLY_SIMULATES.contains(&f))
+        {
             return caps[0].to_owned();
         }
-        format!("apt-get -o DPkg::Lock::Timeout={APT_LOCK_WAIT}{opts} {}", &caps[2])
+        format!(
+            "apt-get -o DPkg::Lock::Timeout={APT_LOCK_WAIT}{opts} {}",
+            &caps[2]
+        )
     })
     .into_owned()
 }
@@ -1115,7 +1316,8 @@ pub const VANILLA_STABLE_COMMAND: &str = "dnf -y copr enable @kernel-vanilla/sta
 // ------------------------------------------------------------ Secure Boot
 
 /// Variável EFI que guarda o estado do Secure Boot. Legível por usuário comum.
-pub const SECURE_BOOT_VAR: &str = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+pub const SECURE_BOOT_VAR: &str =
+    "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 
 /// A variável tem 4 bytes de atributos e 1 byte de valor (1 = ligado).
 pub fn parse_secure_boot(data: &[u8]) -> Option<bool> {
@@ -1170,14 +1372,21 @@ pub fn redact(text: &str, home: Option<&str>) -> String {
     static URL_CREDS: OnceLock<Regex> = OnceLock::new();
     static SECRET_KV: OnceLock<Regex> = OnceLock::new();
     static BEARER: OnceLock<Regex> = OnceLock::new();
-    let url_creds = URL_CREDS.get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@").expect("regex"));
+    let url_creds = URL_CREDS.get_or_init(|| {
+        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@").expect("regex")
+    });
     let secret_kv = SECRET_KV.get_or_init(|| {
         Regex::new(r"(?i)\b(password|passwd|passphrase|pwd|token|secret|api[_-]?key|access[_-]?key|authorization)\b(\s*[=:]\s*)\S+").expect("regex")
     });
-    let bearer = BEARER.get_or_init(|| Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").expect("regex"));
+    let bearer = BEARER.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").expect("regex")
+    });
 
     let mut out = text.to_owned();
-    if let Some(home) = home.filter(|h| h.len() > 1) {
+    if let Some(home) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())
+    {
         out = out.replace(home, "~");
     }
     out = url_creds.replace_all(&out, "${1}***@").into_owned();
@@ -1193,9 +1402,15 @@ pub fn build_diagnostic(d: &Diagnostic) -> String {
     let mut output = clean(d.output.trim());
     if output.chars().count() > DIAGNOSTIC_MAX_OUTPUT {
         let skip = output.chars().count() - DIAGNOSTIC_MAX_OUTPUT;
-        output = format!("[...cut...]\n{}", output.chars().skip(skip).collect::<String>());
+        output = format!(
+            "[...cut...]\n{}",
+            output.chars().skip(skip).collect::<String>()
+        );
     }
-    let status = d.status.map(|c| c.to_string()).unwrap_or_else(|| "not available".to_owned());
+    let status = d
+        .status
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "not available".to_owned());
     let mut report = format!(
         "Frank Core diagnostic\nVersion: {}\nSystem: {} (backend: {})\nOperation: {}\nExit code: {}\nMessage shown: {}\n",
         d.app_version,
@@ -1218,7 +1433,9 @@ pub fn build_diagnostic(d: &Diagnostic) -> String {
 /// Aspas simples seguras para uma linha de shell (equivalente a `shlex.quote`).
 pub fn shell_quote(value: &str) -> String {
     if !value.is_empty()
-        && value.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c))
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c))
     {
         return value.to_owned();
     }
@@ -1233,7 +1450,11 @@ pub fn format_failure(template: &str, result: &CommandResult) -> String {
     if output.chars().count() > 200 {
         shown.push('…');
     }
-    let detail = if shown.is_empty() { String::new() } else { format!(": {shown}") };
+    let detail = if shown.is_empty() {
+        String::new()
+    } else {
+        format!(": {shown}")
+    };
     crate::i18n::fill(template, &[result.status.to_string(), detail])
 }
 
@@ -1243,7 +1464,11 @@ mod tests {
     use fake_fs::FakeFs;
 
     fn entry(version: &str) -> KernelEntry {
-        KernelEntry { version: version.into(), kind: "Fedora".into(), package: "kernel-core".into() }
+        KernelEntry {
+            version: version.into(),
+            kind: "Fedora".into(),
+            package: "kernel-core".into(),
+        }
     }
 
     fn many(versions: &[&str]) -> Vec<KernelEntry> {
@@ -1257,12 +1482,21 @@ mod tests {
     // ---- ordem dos kernels instalados
 
     fn rpm_order(lines: &[&str]) -> Vec<String> {
-        parse_rpm_kernels(&lines.join("\n")).into_iter().map(|k| k.version).collect()
+        parse_rpm_kernels(&lines.join("\n"))
+            .into_iter()
+            .map(|k| k.version)
+            .collect()
     }
 
     fn deb_order(versions: &[&str]) -> Vec<String> {
-        let text: Vec<String> = versions.iter().map(|v| format!("linux-image-{v}\tinstall ok installed")).collect();
-        parse_dpkg_kernels(&text.join("\n")).into_iter().map(|k| k.version).collect()
+        let text: Vec<String> = versions
+            .iter()
+            .map(|v| format!("linux-image-{v}\tinstall ok installed"))
+            .collect();
+        parse_dpkg_kernels(&text.join("\n"))
+            .into_iter()
+            .map(|k| k.version)
+            .collect()
     }
 
     #[test]
@@ -1272,13 +1506,32 @@ mod tests {
             "kernel-core\t6.12.10-300.fc41.x86_64",
             "kernel-core\t6.12.9-300.fc41.x86_64",
         ]);
-        assert_eq!(o, ["6.12.10-300.fc41.x86_64", "6.12.9-300.fc41.x86_64", "6.12.8-200.fc41.x86_64"]);
+        assert_eq!(
+            o,
+            [
+                "6.12.10-300.fc41.x86_64",
+                "6.12.9-300.fc41.x86_64",
+                "6.12.8-200.fc41.x86_64"
+            ]
+        );
     }
 
     #[test]
     fn fedora_minor_e_build() {
-        assert_eq!(rpm_order(&["kernel-core\t6.9.12-200.fc40.x86_64", "kernel-core\t6.10.3-200.fc40.x86_64"])[0], "6.10.3-200.fc40.x86_64");
-        assert_eq!(rpm_order(&["kernel-core\t6.12.9-99.fc41.x86_64", "kernel-core\t6.12.9-300.fc41.x86_64"])[0], "6.12.9-300.fc41.x86_64");
+        assert_eq!(
+            rpm_order(&[
+                "kernel-core\t6.9.12-200.fc40.x86_64",
+                "kernel-core\t6.10.3-200.fc40.x86_64"
+            ])[0],
+            "6.10.3-200.fc40.x86_64"
+        );
+        assert_eq!(
+            rpm_order(&[
+                "kernel-core\t6.12.9-99.fc41.x86_64",
+                "kernel-core\t6.12.9-300.fc41.x86_64"
+            ])[0],
+            "6.12.9-300.fc41.x86_64"
+        );
     }
 
     #[test]
@@ -1290,13 +1543,23 @@ mod tests {
 
     #[test]
     fn debian_abi_compara_como_numero() {
-        assert_eq!(deb_order(&["6.8.0-9-generic", "6.8.0-100-generic", "6.8.0-45-generic"]), ["6.8.0-100-generic", "6.8.0-45-generic", "6.8.0-9-generic"]);
-        assert_eq!(deb_order(&["6.8.0-45-generic", "7.2.6-070206-generic"])[0], "7.2.6-070206-generic");
+        assert_eq!(
+            deb_order(&["6.8.0-9-generic", "6.8.0-100-generic", "6.8.0-45-generic"]),
+            ["6.8.0-100-generic", "6.8.0-45-generic", "6.8.0-9-generic"]
+        );
+        assert_eq!(
+            deb_order(&["6.8.0-45-generic", "7.2.6-070206-generic"])[0],
+            "7.2.6-070206-generic"
+        );
     }
 
     #[test]
     fn ordem_nao_depende_da_ordem_de_entrada() {
-        let a = ["kernel-core\t6.12.8-200.fc41.x86_64", "kernel-core\t6.12.10-300.fc41.x86_64", "kernel-core\t6.12.9-300.fc41.x86_64"];
+        let a = [
+            "kernel-core\t6.12.8-200.fc41.x86_64",
+            "kernel-core\t6.12.10-300.fc41.x86_64",
+            "kernel-core\t6.12.9-300.fc41.x86_64",
+        ];
         let mut b = a;
         b.reverse();
         assert_eq!(rpm_order(&a), rpm_order(&b));
@@ -1304,7 +1567,15 @@ mod tests {
 
     #[test]
     fn chave_natural_nao_estoura_com_texto_estranho() {
-        for v in ["", "---", "ç.ã", "6..", "x86_64", "\0", "99999999999999999999999"] {
+        for v in [
+            "",
+            "---",
+            "ç.ã",
+            "6..",
+            "x86_64",
+            "\0",
+            "99999999999999999999999",
+        ] {
             let _ = natural_key(v);
         }
     }
@@ -1323,7 +1594,13 @@ mod tests {
         let k = parse_rpm_kernels(
             "kernel-core\t6.12.9-300.fc41.x86_64\nkernel-core\t7.1.0-0.rc3.260516.6916d570.326.vanilla.fc44.x86_64\nkernel-core\t6.18.9-1.cachyos1.fc44.x86_64\n",
         );
-        let kind = |v: &str| k.iter().find(|e| e.version.contains(v)).unwrap().kind.clone();
+        let kind = |v: &str| {
+            k.iter()
+                .find(|e| e.version.contains(v))
+                .unwrap()
+                .kind
+                .clone()
+        };
         assert_eq!(kind("vanilla"), "Vanilla");
         assert_eq!(kind("6.12.9"), "Fedora");
         assert_eq!(kind("cachyos"), "CachyOS");
@@ -1368,7 +1645,13 @@ mod tests {
         let k = parse_dpkg_kernels(
             "linux-image-6.12.1-x64v3-xanmod1\tinstall ok installed\nlinux-image-6.17.5-1-liquorix-amd64\tinstall ok installed\n",
         );
-        let kind = |p: &str| k.iter().find(|e| e.package.contains(p)).unwrap().kind.clone();
+        let kind = |p: &str| {
+            k.iter()
+                .find(|e| e.package.contains(p))
+                .unwrap()
+                .kind
+                .clone()
+        };
         assert_eq!(kind("xanmod"), "XanMod");
         assert_eq!(kind("liquorix"), "Liquorix");
     }
@@ -1378,7 +1661,13 @@ mod tests {
         let k = parse_dpkg_kernels(
             "linux-image-6.12.57+deb13-amd64\tinstall ok installed\nlinux-image-6.12.57+deb13-rt-amd64\tinstall ok installed\nlinux-image-6.12.57+deb13-cloud-amd64\tinstall ok installed\n",
         );
-        let kind = |p: &str| k.iter().find(|e| e.package.ends_with(p)).unwrap().kind.clone();
+        let kind = |p: &str| {
+            k.iter()
+                .find(|e| e.package.ends_with(p))
+                .unwrap()
+                .kind
+                .clone()
+        };
         assert_eq!(kind("deb13-amd64"), "Debian");
         assert_eq!(kind("rt-amd64"), "Realtime");
         assert_eq!(kind("cloud-amd64"), "Cloud");
@@ -1390,7 +1679,13 @@ mod tests {
             "linux-image-6.8.0-31-generic\tinstall ok installed\nlinux-image-6.8.0-31-lowlatency\tinstall ok installed\n\
              linux-image-6.8.0-31-azure\tinstall ok installed\nlinux-image-6.8.0-31-cloud-amd64\tinstall ok installed\n",
         );
-        let kind = |v: &str| k.iter().find(|e| e.package.ends_with(v)).unwrap().kind.clone();
+        let kind = |v: &str| {
+            k.iter()
+                .find(|e| e.package.ends_with(v))
+                .unwrap()
+                .kind
+                .clone()
+        };
         assert_eq!(kind("generic"), "Generic");
         assert_eq!(kind("lowlatency"), "Low Latency");
         assert_eq!(kind("azure"), "Kernel");
@@ -1400,26 +1695,44 @@ mod tests {
     #[test]
     fn debian_pacotes_da_versao_so_dela() {
         let names = strs(&[
-            "linux-image-7.0.0-38-generic", "linux-modules-7.0.0-38-generic", "linux-headers-7.0.0-38-generic",
-            "linux-headers-7.0.0-38", "linux-image-7.0.0-38-generic-64k", "linux-image-7.0.0-34-generic",
+            "linux-image-7.0.0-38-generic",
+            "linux-modules-7.0.0-38-generic",
+            "linux-headers-7.0.0-38-generic",
+            "linux-headers-7.0.0-38",
+            "linux-image-7.0.0-38-generic-64k",
+            "linux-image-7.0.0-34-generic",
         ]);
         let got = debian_packages_of("7.0.0-38-generic", &names);
         assert!(got.contains(&"linux-image-7.0.0-38-generic".to_string()));
-        assert!(got.contains(&"linux-headers-7.0.0-38".to_string()), "leva o headers comum");
-        assert!(!got.contains(&"linux-image-7.0.0-38-generic-64k".to_string()), "não leva o vizinho");
+        assert!(
+            got.contains(&"linux-headers-7.0.0-38".to_string()),
+            "leva o headers comum"
+        );
+        assert!(
+            !got.contains(&"linux-image-7.0.0-38-generic-64k".to_string()),
+            "não leva o vizinho"
+        );
         assert!(!got.contains(&"linux-image-7.0.0-34-generic".to_string()));
     }
 
     #[test]
     fn debian_prefixo_de_outra_versao_nao_leva_o_vizinho() {
-        let names = strs(&["linux-image-6.12.1-x64v3-xanmod1", "linux-image-6.12.1-x64v3-xanmod10"]);
-        assert_eq!(debian_packages_of("6.12.1-x64v3-xanmod1", &names), ["linux-image-6.12.1-x64v3-xanmod1"]);
+        let names = strs(&[
+            "linux-image-6.12.1-x64v3-xanmod1",
+            "linux-image-6.12.1-x64v3-xanmod10",
+        ]);
+        assert_eq!(
+            debian_packages_of("6.12.1-x64v3-xanmod1", &names),
+            ["linux-image-6.12.1-x64v3-xanmod1"]
+        );
     }
 
     #[test]
     fn debian_headers_comum_fica_se_outro_sabor_depende() {
         let names = strs(&[
-            "linux-image-7.0.0-38-generic", "linux-image-7.0.0-38-lowlatency", "linux-headers-7.0.0-38",
+            "linux-image-7.0.0-38-generic",
+            "linux-image-7.0.0-38-lowlatency",
+            "linux-headers-7.0.0-38",
             "linux-headers-7.0.0-38-lowlatency",
         ]);
         let got = debian_packages_of("7.0.0-38-generic", &names);
@@ -1428,21 +1741,47 @@ mod tests {
 
     #[test]
     fn debian_sem_pacote_da_versao_devolve_vazio() {
-        assert!(debian_packages_of("1.2.3-4-x", &strs(&["bash", "linux-image-9.9.9-1-y"])).is_empty());
+        assert!(
+            debian_packages_of("1.2.3-4-x", &strs(&["bash", "linux-image-9.9.9-1-y"])).is_empty()
+        );
     }
 
     // ---- arch
 
     #[test]
     fn arch_reconhece_kernels_de_repositorio_e_de_aur() {
-        for ok in ["linux", "linux-lts", "linux-zen", "linux-hardened", "linux-rt", "linux-rt-lts", "linux-zen-lts", "linux-xanmod", "linux-cachyos", "linux-pika", "linux-clear"] {
+        for ok in [
+            "linux",
+            "linux-lts",
+            "linux-zen",
+            "linux-hardened",
+            "linux-rt",
+            "linux-rt-lts",
+            "linux-zen-lts",
+            "linux-xanmod",
+            "linux-cachyos",
+            "linux-pika",
+            "linux-clear",
+        ] {
             assert!(is_arch_kernel_package(ok), "{ok}");
         }
     }
 
     #[test]
     fn arch_rejeita_o_que_nao_e_kernel() {
-        for no in ["linux-firmware", "linux-firmware-nvidia", "linux-headers", "linux-zen-headers", "linux-api-headers", "linux-docs", "linux-tools", "linux-perf", "bash", "linuxptp", "linux-"] {
+        for no in [
+            "linux-firmware",
+            "linux-firmware-nvidia",
+            "linux-headers",
+            "linux-zen-headers",
+            "linux-api-headers",
+            "linux-docs",
+            "linux-tools",
+            "linux-perf",
+            "bash",
+            "linuxptp",
+            "linux-",
+        ] {
             assert!(!is_arch_kernel_package(no), "{no}");
         }
     }
@@ -1451,7 +1790,11 @@ mod tests {
     fn arch_lista_ordenada_por_versao_e_com_tipos() {
         let k = parse_pacman_kernels("linux 6.9.9.arch1-1\nlinux-lts 6.6.30-1\nlinux-zen 6.9.10.zen1-1\nlinux-firmware 20240101-1\nbash 5.2-1\n");
         let pk: Vec<&str> = k.iter().map(|e| e.package.as_str()).collect();
-        assert_eq!(pk, ["linux-zen", "linux", "linux-lts"], "6.9.10 vem antes de 6.9.9");
+        assert_eq!(
+            pk,
+            ["linux-zen", "linux", "linux-lts"],
+            "6.9.10 vem antes de 6.9.9"
+        );
         assert_eq!(k[0].kind, "Zen");
         assert_eq!(k[1].kind, "Arch (default)");
         assert_eq!(k[2].kind, "LTS");
@@ -1484,7 +1827,11 @@ mod tests {
     }
 
     fn kernel(package: &str, version: &str) -> KernelEntry {
-        KernelEntry { package: package.to_owned(), version: version.to_owned(), kind: "Kernel".to_owned() }
+        KernelEntry {
+            package: package.to_owned(),
+            version: version.to_owned(),
+            kind: "Kernel".to_owned(),
+        }
     }
 
     #[test]
@@ -1497,7 +1844,10 @@ mod tests {
             "kernel-core-7.3.6-300.fc45.x86_64".to_string(),
             "kernel-core-7.2.11-300.fc45.x86_64".to_string(),
         ];
-        assert_eq!(hide_installed(Backend::Fedora, available, &installed), ["kernel-core-7.2.11-300.fc45.x86_64"]);
+        assert_eq!(
+            hide_installed(Backend::Fedora, available, &installed),
+            ["kernel-core-7.2.11-300.fc45.x86_64"]
+        );
     }
 
     #[test]
@@ -1508,24 +1858,43 @@ mod tests {
             "linux-image-unsigned-6.8.0-31-generic".to_string(),
             "linux-image-6.8.0-32-generic".to_string(),
         ];
-        assert_eq!(hide_installed(Backend::Debian, available, &installed), ["linux-image-6.8.0-32-generic"]);
+        assert_eq!(
+            hide_installed(Backend::Debian, available, &installed),
+            ["linux-image-6.8.0-32-generic"]
+        );
     }
 
     #[test]
     fn instalar_esconde_kernel_ja_instalado_no_arch() {
         let installed = [kernel("linux-zen", "6.17.9.arch1-1")];
-        let available = vec!["linux".to_string(), "linux-zen".to_string(), "linux-lts".to_string()];
-        assert_eq!(hide_installed(Backend::Arch, available, &installed), ["linux", "linux-lts"]);
+        let available = vec![
+            "linux".to_string(),
+            "linux-zen".to_string(),
+            "linux-lts".to_string(),
+        ];
+        assert_eq!(
+            hide_installed(Backend::Arch, available, &installed),
+            ["linux", "linux-lts"]
+        );
     }
 
     // ---- kernel em execução
 
     #[test]
     fn running_igual_e_diferente() {
-        assert!(kernel_matches_running("6.12.9-300.fc41.x86_64", "6.12.9-300.fc41.x86_64"));
-        assert!(!kernel_matches_running("6.12.9-300.fc41.x86_64", "6.12.10-300.fc41.x86_64"));
+        assert!(kernel_matches_running(
+            "6.12.9-300.fc41.x86_64",
+            "6.12.9-300.fc41.x86_64"
+        ));
+        assert!(!kernel_matches_running(
+            "6.12.9-300.fc41.x86_64",
+            "6.12.10-300.fc41.x86_64"
+        ));
         assert!(!kernel_matches_running("6.11.5-1", "6.11.5-10"));
-        assert!(kernel_matches_running("6.12.9-300.fc41", "6.12.9-300.fc41.x86_64"));
+        assert!(kernel_matches_running(
+            "6.12.9-300.fc41",
+            "6.12.9-300.fc41.x86_64"
+        ));
         assert!(!kernel_matches_running("6.12.9-300.fc41.x86_64", ""));
     }
 
@@ -1533,7 +1902,11 @@ mod tests {
 
     #[test]
     fn nao_remove_o_kernel_em_execucao() {
-        let all = many(&["6.12.9-1.fc41.x86_64", "6.11.1-1.fc41.x86_64", "6.10.1-1.fc41.x86_64"]);
+        let all = many(&[
+            "6.12.9-1.fc41.x86_64",
+            "6.11.1-1.fc41.x86_64",
+            "6.10.1-1.fc41.x86_64",
+        ]);
         let v = check_kernel_removal(&all[0], "6.12.9-1.fc41.x86_64", None, &all);
         assert!(!v.allowed);
         assert!(v.reason.contains("running right now"));
@@ -1541,7 +1914,11 @@ mod tests {
 
     #[test]
     fn running_desconhecido_bloqueia_tudo() {
-        let all = many(&["6.12.9-1.fc41.x86_64", "6.11.1-1.fc41.x86_64", "6.10.1-1.fc41.x86_64"]);
+        let all = many(&[
+            "6.12.9-1.fc41.x86_64",
+            "6.11.1-1.fc41.x86_64",
+            "6.10.1-1.fc41.x86_64",
+        ]);
         for e in &all {
             assert!(!check_kernel_removal(e, "", None, &all).allowed);
         }
@@ -1549,8 +1926,17 @@ mod tests {
 
     #[test]
     fn nao_remove_o_padrao_do_bootloader() {
-        let all = many(&["6.12.9-1.fc41.x86_64", "6.11.1-1.fc41.x86_64", "6.10.1-1.fc41.x86_64"]);
-        let v = check_kernel_removal(&all[1], "6.12.9-1.fc41.x86_64", Some("6.11.1-1.fc41.x86_64"), &all);
+        let all = many(&[
+            "6.12.9-1.fc41.x86_64",
+            "6.11.1-1.fc41.x86_64",
+            "6.10.1-1.fc41.x86_64",
+        ]);
+        let v = check_kernel_removal(
+            &all[1],
+            "6.12.9-1.fc41.x86_64",
+            Some("6.11.1-1.fc41.x86_64"),
+            &all,
+        );
         assert!(!v.allowed);
         assert!(v.reason.contains("bootloader"));
         assert!(check_kernel_removal(&all[1], "6.12.9-1.fc41.x86_64", None, &all).allowed);
@@ -1560,20 +1946,40 @@ mod tests {
     fn precisa_sobrar_ao_menos_dois() {
         let two = many(&["6.12.9-1.fc41.x86_64", "6.11.1-1.fc41.x86_64"]);
         assert!(!check_kernel_removal(&two[1], "6.12.9-1.fc41.x86_64", None, &two).allowed);
-        let three = many(&["6.12.9-1.fc41.x86_64", "6.11.1-1.fc41.x86_64", "6.10.1-1.fc41.x86_64"]);
+        let three = many(&[
+            "6.12.9-1.fc41.x86_64",
+            "6.11.1-1.fc41.x86_64",
+            "6.10.1-1.fc41.x86_64",
+        ]);
         assert!(check_kernel_removal(&three[2], "6.12.9-1.fc41.x86_64", None, &three).allowed);
     }
 
     #[test]
     fn entrada_fora_da_varredura_conta_como_sobrevivente() {
         let installed = many(&["6.12.9-1.fc41.x86_64", "6.11.1-1.fc41.x86_64"]);
-        assert!(check_kernel_removal(&entry("6.9.1-1.fc41.x86_64"), "6.12.9-1.fc41.x86_64", None, &installed).allowed);
+        assert!(
+            check_kernel_removal(
+                &entry("6.9.1-1.fc41.x86_64"),
+                "6.12.9-1.fc41.x86_64",
+                None,
+                &installed
+            )
+            .allowed
+        );
     }
 
     #[test]
     fn arch_nao_remove_o_padrao_mesmo_com_formato_diferente() {
-        let mk = |p: &str, v: &str| KernelEntry { version: v.into(), kind: "Zen".into(), package: p.into() };
-        let all = vec![mk("linux", "6.11.3.arch1-1"), mk("linux-zen", "6.11.3.zen1-1"), mk("linux-lts", "6.6.30-1")];
+        let mk = |p: &str, v: &str| KernelEntry {
+            version: v.into(),
+            kind: "Zen".into(),
+            package: p.into(),
+        };
+        let all = vec![
+            mk("linux", "6.11.3.arch1-1"),
+            mk("linux-zen", "6.11.3.zen1-1"),
+            mk("linux-lts", "6.6.30-1"),
+        ];
         let v = check_kernel_removal(&all[2], "6.11.3-arch1-1", Some("6.6.30-1"), &all);
         assert!(!v.allowed);
     }
@@ -1582,41 +1988,86 @@ mod tests {
 
     #[test]
     fn remocao_confirmada_quando_o_kernel_saiu() {
-        let r = confirm_removal(&entry("6.10.1-1.fc41.x86_64"), &strs(&["kernel-core-6.10.1-1.fc41.x86_64"]), Ok(many(&["6.12.9-1.fc41.x86_64"])), CommandResult::new(0, "feito"));
+        let r = confirm_removal(
+            &entry("6.10.1-1.fc41.x86_64"),
+            &strs(&["kernel-core-6.10.1-1.fc41.x86_64"]),
+            Ok(many(&["6.12.9-1.fc41.x86_64"])),
+            CommandResult::new(0, "feito"),
+        );
         assert!(r.success());
     }
 
     #[test]
     fn sucesso_falso_do_dnf_e_pego_pela_versao() {
-        let r = confirm_removal(&entry("6.10.1-1.fc41.x86_64"), &[], Ok(many(&["6.12.9-1.fc41.x86_64", "6.10.1-1.fc41.x86_64"])), CommandResult::new(0, "No packages marked for removal."));
+        let r = confirm_removal(
+            &entry("6.10.1-1.fc41.x86_64"),
+            &[],
+            Ok(many(&["6.12.9-1.fc41.x86_64", "6.10.1-1.fc41.x86_64"])),
+            CommandResult::new(0, "No packages marked for removal."),
+        );
         assert!(!r.success());
         assert!(r.output.contains("is still installed"));
     }
 
     #[test]
     fn debian_sucesso_falso_e_pego_pelo_nome_do_pacote() {
-        let alvo = KernelEntry { version: "6.8.0-31-generic".into(), kind: "Generic".into(), package: "linux-image-6.8.0-31-generic".into() };
-        let r = confirm_removal(&alvo, &strs(&["linux-image-6.8.0-31-generic"]), Ok(vec![alvo.clone()]), CommandResult::new(0, ""));
+        let alvo = KernelEntry {
+            version: "6.8.0-31-generic".into(),
+            kind: "Generic".into(),
+            package: "linux-image-6.8.0-31-generic".into(),
+        };
+        let r = confirm_removal(
+            &alvo,
+            &strs(&["linux-image-6.8.0-31-generic"]),
+            Ok(vec![alvo.clone()]),
+            CommandResult::new(0, ""),
+        );
         assert!(!r.success());
-        assert!(r.output.contains("still installed: linux-image-6.8.0-31-generic"));
+        assert!(r
+            .output
+            .contains("still installed: linux-image-6.8.0-31-generic"));
     }
 
     #[test]
     fn debian_variantes_da_mesma_versao_nao_dao_falso_positivo() {
-        let alvo = KernelEntry { version: "6.1.0-13".into(), kind: "Generic".into(), package: "linux-image-6.1.0-13-generic".into() };
-        let outra = KernelEntry { version: "6.1.0-13".into(), kind: "Low Latency".into(), package: "linux-image-6.1.0-13-lowlatency".into() };
-        let r = confirm_removal(&alvo, &strs(&["linux-image-6.1.0-13-generic"]), Ok(vec![outra]), CommandResult::new(0, ""));
+        let alvo = KernelEntry {
+            version: "6.1.0-13".into(),
+            kind: "Generic".into(),
+            package: "linux-image-6.1.0-13-generic".into(),
+        };
+        let outra = KernelEntry {
+            version: "6.1.0-13".into(),
+            kind: "Low Latency".into(),
+            package: "linux-image-6.1.0-13-lowlatency".into(),
+        };
+        let r = confirm_removal(
+            &alvo,
+            &strs(&["linux-image-6.1.0-13-generic"]),
+            Ok(vec![outra]),
+            CommandResult::new(0, ""),
+        );
         assert!(r.success());
     }
 
     #[test]
     fn outro_kernel_do_fedora_nao_acusa_falso_positivo() {
-        assert!(confirm_removal(&entry("6.10.1-1.fc41.x86_64"), &[], Ok(many(&["6.12.9-1.fc41.x86_64"])), CommandResult::new(0, "")).success());
+        assert!(confirm_removal(
+            &entry("6.10.1-1.fc41.x86_64"),
+            &[],
+            Ok(many(&["6.12.9-1.fc41.x86_64"])),
+            CommandResult::new(0, "")
+        )
+        .success());
     }
 
     #[test]
     fn releitura_falha_mantem_sucesso_e_avisa() {
-        let r = confirm_removal(&entry("6.10.1-1.fc41.x86_64"), &[], Err("rpm falhou".into()), CommandResult::new(0, "ok"));
+        let r = confirm_removal(
+            &entry("6.10.1-1.fc41.x86_64"),
+            &[],
+            Err("rpm falhou".into()),
+            CommandResult::new(0, "ok"),
+        );
         assert!(r.success());
         assert!(r.output.contains("could not re-read"));
     }
@@ -1624,7 +2075,13 @@ mod tests {
     #[test]
     fn candidatos_fedora() {
         let rpm = "kernel-core-6.12.9-1.fc41.x86_64\nkernel-modules-6.12.9-1.fc41.x86_64\nkernel-core-6.11.1-1.fc41.x86_64\nbash-6.12.9-1.fc41.x86_64\n";
-        assert_eq!(removal_candidates(rpm, "6.12.9-1.fc41.x86_64"), ["kernel-core-6.12.9-1.fc41.x86_64", "kernel-modules-6.12.9-1.fc41.x86_64"]);
+        assert_eq!(
+            removal_candidates(rpm, "6.12.9-1.fc41.x86_64"),
+            [
+                "kernel-core-6.12.9-1.fc41.x86_64",
+                "kernel-modules-6.12.9-1.fc41.x86_64"
+            ]
+        );
     }
 
     // ---- filtro
@@ -1632,15 +2089,36 @@ mod tests {
     fn blocked(names: &[&str]) -> Vec<String> {
         let owned = strs(names);
         let kept = filter_blocked(&owned);
-        names.iter().filter(|n| !kept.iter().any(|k| k.as_str() == **n)).map(|s| s.to_string()).collect()
+        names
+            .iter()
+            .filter(|n| !kept.iter().any(|k| k.as_str() == **n))
+            .map(|s| s.to_string())
+            .collect()
     }
 
     #[test]
     fn kernels_validos_passam() {
         let validos = [
-            "linux", "linux-lts", "linux-zen", "linux-hardened", "linux-rt", "linux-rt-lts", "linux-zen-lts", "linux-xanmod",
-            "linux-cachyos", "kernel", "kernel-core", "kernel-rt", "kernel-uek", "kernel-lt", "kernel-cachyos", "kernel-longterm",
-            "linux-image-6.8.0-31-generic", "linux-image-6.8.0-31-rt", "linux-image-6.8.0-31-oem", "linux-image-7.3.0-1003-azure-fde",
+            "linux",
+            "linux-lts",
+            "linux-zen",
+            "linux-hardened",
+            "linux-rt",
+            "linux-rt-lts",
+            "linux-zen-lts",
+            "linux-xanmod",
+            "linux-cachyos",
+            "kernel",
+            "kernel-core",
+            "kernel-rt",
+            "kernel-uek",
+            "kernel-lt",
+            "kernel-cachyos",
+            "kernel-longterm",
+            "linux-image-6.8.0-31-generic",
+            "linux-image-6.8.0-31-rt",
+            "linux-image-6.8.0-31-oem",
+            "linux-image-7.3.0-1003-azure-fde",
             "linux-image-unsigned-6.8.0-31-generic",
         ];
         assert!(blocked(&validos).is_empty());
@@ -1649,9 +2127,25 @@ mod tests {
     #[test]
     fn auxiliares_sao_bloqueados() {
         for name in [
-            "kernel-devel", "kernel-headers", "kernel-tools", "kernel-debug", "kernel-modules", "kernel-modules-extra", "kernel-rescue",
-            "kernel-doc", "kernel-dbg", "kernel-firmware", "kernel-cross-headers", "linux-headers-generic", "linux-tools-common",
-            "linux-firmware", "linux-docs", "linux-image-6.8.0-31-generic-dbgsym", "linux-perf", "linux-api-headers", "linux-lts-docs",
+            "kernel-devel",
+            "kernel-headers",
+            "kernel-tools",
+            "kernel-debug",
+            "kernel-modules",
+            "kernel-modules-extra",
+            "kernel-rescue",
+            "kernel-doc",
+            "kernel-dbg",
+            "kernel-firmware",
+            "kernel-cross-headers",
+            "linux-headers-generic",
+            "linux-tools-common",
+            "linux-firmware",
+            "linux-docs",
+            "linux-image-6.8.0-31-generic-dbgsym",
+            "linux-perf",
+            "linux-api-headers",
+            "linux-lts-docs",
         ] {
             assert_eq!(blocked(&[name]), [name], "{name} devia ser bloqueado");
         }
@@ -1659,37 +2153,64 @@ mod tests {
 
     #[test]
     fn palavra_bloqueada_so_vale_como_token_inteiro() {
-        assert!(blocked(&["linux-rapid", "linux-docker", "linux-docview", "kernel-apix"]).is_empty());
+        assert!(blocked(&[
+            "linux-rapid",
+            "linux-docker",
+            "linux-docview",
+            "kernel-apix"
+        ])
+        .is_empty());
         assert!(blocked(&["kernel-core-6.12.10-300.fc41.x86_64"]).is_empty());
         assert_eq!(blocked(&["kernel-devel-6.12.10-300.fc41.x86_64"]).len(), 1);
     }
 
     #[test]
     fn filtro_remove_duplicatas_e_ordena() {
-        assert_eq!(filter_blocked(&strs(&["kernel-b", "kernel-a", "kernel-b"])), ["kernel-a", "kernel-b"]);
+        assert_eq!(
+            filter_blocked(&strs(&["kernel-b", "kernel-a", "kernel-b"])),
+            ["kernel-a", "kernel-b"]
+        );
         assert!(filter_blocked(&[]).is_empty());
     }
 
     #[test]
     fn fedora_busca_descarta_progresso_do_dnf_e_src() {
         let saida = "Atualizando e carregando repositórios...\nkernel-core-6.12.9-1.fc41.x86_64\nkernel-6.12.9-1.fc41.src\nkernel-devel-6.12.9-1.fc41.x86_64\nkernel-core-6.12.9-1.fc41.x86_64\n";
-        assert_eq!(parse_available_fedora(saida), ["kernel-core-6.12.9-1.fc41.x86_64"]);
-        assert!(FEDORA_KERNEL_NAMES.contains(&"kernel-longterm") && FEDORA_KERNEL_NAMES.contains(&"kernel-vanilla*"));
+        assert_eq!(
+            parse_available_fedora(saida),
+            ["kernel-core-6.12.9-1.fc41.x86_64"]
+        );
+        assert!(
+            FEDORA_KERNEL_NAMES.contains(&"kernel-longterm")
+                && FEDORA_KERNEL_NAMES.contains(&"kernel-vanilla*")
+        );
     }
 
     // ---- kernel padrão: Fedora e Debian
 
     #[test]
     fn fedora_default_ignora_avisos() {
-        assert_eq!(parse_default_fedora("aviso\n/boot/vmlinuz-6.12.9-300.fc41.x86_64\n").as_deref(), Some("6.12.9-300.fc41.x86_64"));
+        assert_eq!(
+            parse_default_fedora("aviso\n/boot/vmlinuz-6.12.9-300.fc41.x86_64\n").as_deref(),
+            Some("6.12.9-300.fc41.x86_64")
+        );
         assert_eq!(parse_default_fedora("nada"), None);
         assert_eq!(parse_default_fedora("/boot/vmlinuz-"), None);
     }
 
     #[test]
     fn debian_default_do_grubenv() {
-        assert_eq!(parse_default_debian("saved_entry=Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-31-generic\n").as_deref(), Some("6.8.0-31-generic"));
-        assert_eq!(parse_default_debian("saved_entry=Ubuntu\n").as_deref(), Some("Ubuntu"));
+        assert_eq!(
+            parse_default_debian(
+                "saved_entry=Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-31-generic\n"
+            )
+            .as_deref(),
+            Some("6.8.0-31-generic")
+        );
+        assert_eq!(
+            parse_default_debian("saved_entry=Ubuntu\n").as_deref(),
+            Some("Ubuntu")
+        );
         assert_eq!(parse_default_debian("outra=coisa\n"), None);
         assert_eq!(parse_default_debian("saved_entry=\n"), None);
     }
@@ -1702,15 +2223,24 @@ mod tests {
         assert!(fedora_uses_grub(so_grub));
         assert!(!fedora_uses_grub(so_sd));
         assert!(!fedora_uses_grub(|_| false));
-        assert!(fedora_uses_grub(efi), "BLS do Fedora tem entries E GRUB: continua sendo GRUB");
+        assert!(
+            fedora_uses_grub(efi),
+            "BLS do Fedora tem entries E GRUB: continua sendo GRUB"
+        );
     }
 
     // ---- kernel padrão: bootloaders do Arch
 
     #[test]
     fn arch_grub_com_versao_fixa() {
-        let fs = FakeFs::default().with("/etc/default/grub", "GRUB_TIMEOUT=5\nGRUB_DEFAULT=\"Arch Linux, with Linux 6.11.3-arch1-1\"\n");
-        assert_eq!(default_arch(&fs), (Some("grub"), Some("6.11.3-arch1-1".into())));
+        let fs = FakeFs::default().with(
+            "/etc/default/grub",
+            "GRUB_TIMEOUT=5\nGRUB_DEFAULT=\"Arch Linux, with Linux 6.11.3-arch1-1\"\n",
+        );
+        assert_eq!(
+            default_arch(&fs),
+            (Some("grub"), Some("6.11.3-arch1-1".into()))
+        );
     }
 
     #[test]
@@ -1722,17 +2252,32 @@ mod tests {
     #[test]
     fn arch_systemd_boot_com_uma_entrada() {
         let fs = FakeFs::default()
-            .with("/boot/loader/loader.conf", "timeout 3\ndefault arch-linux.conf\n")
-            .with("/boot/loader/entries/arch-linux.conf", "title Arch\nversion 6.11.3-arch1-1\n")
-            .with("/boot/loader/entries/arch-lts.conf", "title LTS\nversion 6.6.30-1\n");
-        assert_eq!(default_arch(&fs), (Some("systemd-boot"), Some("6.11.3-arch1-1".into())));
+            .with(
+                "/boot/loader/loader.conf",
+                "timeout 3\ndefault arch-linux.conf\n",
+            )
+            .with(
+                "/boot/loader/entries/arch-linux.conf",
+                "title Arch\nversion 6.11.3-arch1-1\n",
+            )
+            .with(
+                "/boot/loader/entries/arch-lts.conf",
+                "title LTS\nversion 6.6.30-1\n",
+            );
+        assert_eq!(
+            default_arch(&fs),
+            (Some("systemd-boot"), Some("6.11.3-arch1-1".into()))
+        );
     }
 
     #[test]
     fn arch_systemd_boot_glob_ambiguo_nao_adivinha() {
         let fs = FakeFs::default()
             .with("/boot/loader/loader.conf", "default arch-*\n")
-            .with("/boot/loader/entries/arch-a.conf", "version 6.11.3-arch1-1\n")
+            .with(
+                "/boot/loader/entries/arch-a.conf",
+                "version 6.11.3-arch1-1\n",
+            )
             .with("/boot/loader/entries/arch-b.conf", "version 6.6.30-1\n");
         assert_eq!(default_arch(&fs), (Some("systemd-boot"), None));
     }
@@ -1740,21 +2285,33 @@ mod tests {
     #[test]
     fn arch_systemd_boot_entrada_sem_version_usa_o_nome_do_arquivo() {
         let fs = FakeFs::default()
-            .with("/boot/loader/loader.conf", "default abc123-6.11.3-arch1-1-1.conf\n")
-            .with("/boot/loader/entries/abc123-6.11.3-arch1-1-1.conf", "title Arch\n");
+            .with(
+                "/boot/loader/loader.conf",
+                "default abc123-6.11.3-arch1-1-1.conf\n",
+            )
+            .with(
+                "/boot/loader/entries/abc123-6.11.3-arch1-1-1.conf",
+                "title Arch\n",
+            );
         assert_eq!(default_arch(&fs).1.as_deref(), Some("6.11.3-arch1-1"));
     }
 
     #[test]
     fn arch_limine_tira_a_extensao_efi() {
-        let fs = FakeFs::default().with("/boot/limine/limine.conf", "timeout: 5\ndefault_path: boot():/limine-6.11.3.efi\n");
+        let fs = FakeFs::default().with(
+            "/boot/limine/limine.conf",
+            "timeout: 5\ndefault_path: boot():/limine-6.11.3.efi\n",
+        );
         assert_eq!(default_arch(&fs), (Some("limine"), Some("6.11.3".into())));
     }
 
     #[test]
     fn arch_refind() {
         let fs = FakeFs::default().with("/boot/efi/loader.conf", "default 6.11.3-arch1-1\n");
-        assert_eq!(default_arch(&fs), (Some("refind"), Some("6.11.3-arch1-1".into())));
+        assert_eq!(
+            default_arch(&fs),
+            (Some("refind"), Some("6.11.3-arch1-1".into()))
+        );
     }
 
     #[test]
@@ -1764,7 +2321,9 @@ mod tests {
 
     #[test]
     fn arch_systemd_boot_ganha_de_grub_sobrando() {
-        let fs = FakeFs::default().with("/boot/loader/loader.conf", "default x.conf\n").with("/etc/default/grub", "GRUB_DEFAULT=0\n");
+        let fs = FakeFs::default()
+            .with("/boot/loader/loader.conf", "default x.conf\n")
+            .with("/etc/default/grub", "GRUB_DEFAULT=0\n");
         assert_eq!(detect_bootloader(&fs), Some("systemd-boot"));
     }
 
@@ -1773,7 +2332,10 @@ mod tests {
         let l = strs(&["# default nao", "timeout: 5", "default=arch.conf"]);
         assert_eq!(value_of_config(&l, "default").as_deref(), Some("arch.conf"));
         assert_eq!(value_of_config(&strs(&["timeout: 5"]), "default"), None);
-        assert_eq!(value_of_config(&strs(&["default_path: 'x y'"]), "default_path").as_deref(), Some("x y"));
+        assert_eq!(
+            value_of_config(&strs(&["default_path: 'x y'"]), "default_path").as_deref(),
+            Some("x y")
+        );
     }
 
     #[test]
@@ -1794,22 +2356,37 @@ mod tests {
         let arch = backend_capabilities(Backend::Arch);
         assert!(!arch.set_default && !arch.default_kernel && arch.remove);
         assert!(!backend_capabilities(Backend::Atomic).installed_list);
-        assert!(!backend_capabilities(Backend::Unknown).unsupported_reason.is_empty());
+        assert!(!backend_capabilities(Backend::Unknown)
+            .unsupported_reason
+            .is_empty());
     }
 
     #[test]
     fn sem_pkexec_desliga_so_o_privilegiado() {
         let fedora = capabilities(Backend::Fedora, false);
         assert!(fedora.installed_list && fedora.search_install);
-        assert!(!fedora.set_default && !fedora.remove && !fedora.check_updates && !fedora.download_updates);
+        assert!(
+            !fedora.set_default
+                && !fedora.remove
+                && !fedora.check_updates
+                && !fedora.download_updates
+        );
         assert!(!fedora.default_kernel && fedora.extra_kernels.is_empty());
         assert!(!fedora.privileged_reason.is_empty());
         // No Arch a leitura do padrão é por arquivo e continua valendo.
-        assert!(capabilities(Backend::Arch, false).default_kernel == backend_capabilities(Backend::Arch).default_kernel);
+        assert!(
+            capabilities(Backend::Arch, false).default_kernel
+                == backend_capabilities(Backend::Arch).default_kernel
+        );
         // Com pkexec nada muda.
-        assert_eq!(capabilities(Backend::Debian, true), backend_capabilities(Backend::Debian));
+        assert_eq!(
+            capabilities(Backend::Debian, true),
+            backend_capabilities(Backend::Debian)
+        );
         // Sem backend suportado, a falta de pkexec não vira o motivo.
-        assert!(capabilities(Backend::Atomic, false).privileged_reason.is_empty());
+        assert!(capabilities(Backend::Atomic, false)
+            .privileged_reason
+            .is_empty());
     }
 
     #[test]
@@ -1822,11 +2399,23 @@ mod tests {
 
     #[test]
     fn apt_ganha_espera_pelo_lock_so_quando_escreve() {
-        assert_eq!(with_apt_lock_wait("apt-get install -y x"), "apt-get -o DPkg::Lock::Timeout=45 install -y x");
-        assert_eq!(with_apt_lock_wait("apt-get -y purge a b"), "apt-get -o DPkg::Lock::Timeout=45 -y purge a b");
+        assert_eq!(
+            with_apt_lock_wait("apt-get install -y x"),
+            "apt-get -o DPkg::Lock::Timeout=45 install -y x"
+        );
+        assert_eq!(
+            with_apt_lock_wait("apt-get -y purge a b"),
+            "apt-get -o DPkg::Lock::Timeout=45 -y purge a b"
+        );
         assert_eq!(with_apt_lock_wait("apt-get update"), "apt-get update");
-        assert_eq!(with_apt_lock_wait("apt-get -s install x"), "apt-get -s install x");
-        assert_eq!(with_apt_lock_wait("apt-get -o DPkg::Lock::Timeout=5 install x"), "apt-get -o DPkg::Lock::Timeout=5 install x");
+        assert_eq!(
+            with_apt_lock_wait("apt-get -s install x"),
+            "apt-get -s install x"
+        );
+        assert_eq!(
+            with_apt_lock_wait("apt-get -o DPkg::Lock::Timeout=5 install x"),
+            "apt-get -o DPkg::Lock::Timeout=5 install x"
+        );
         assert_eq!(with_apt_lock_wait("dnf install -y x"), "dnf install -y x");
     }
 
@@ -1836,17 +2425,47 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
         fn text(&mut self, max: usize) -> String {
             const PIECES: [&str; 28] = [
-                "6", ".", "12", "-", "300", "fc41", "x86_64", "kernel-core", "linux-image-", "\t", "\n", " ", "installed",
-                "saved_entry=", "default", "=", ":", "/boot/vmlinuz-", "ç", "ã", "\u{0}", "'", "\"", "%s", "%", "apt-get install",
-                "pub", "fpr",
+                "6",
+                ".",
+                "12",
+                "-",
+                "300",
+                "fc41",
+                "x86_64",
+                "kernel-core",
+                "linux-image-",
+                "\t",
+                "\n",
+                " ",
+                "installed",
+                "saved_entry=",
+                "default",
+                "=",
+                ":",
+                "/boot/vmlinuz-",
+                "ç",
+                "ã",
+                "\u{0}",
+                "'",
+                "\"",
+                "%s",
+                "%",
+                "apt-get install",
+                "pub",
+                "fpr",
             ];
             let len = (self.next() as usize) % max;
-            (0..len).map(|_| PIECES[(self.next() as usize) % PIECES.len()]).collect()
+            (0..len)
+                .map(|_| PIECES[(self.next() as usize) % PIECES.len()])
+                .collect()
         }
     }
 
@@ -1880,17 +2499,40 @@ mod tests {
             let bytes: Vec<u8> = a.bytes().collect();
             let _ = parse_secure_boot(&bytes);
             let _ = parse_dpkg_metapackages(&a);
-            let _ = metapackage_blocker(&KernelEntry { version: a.clone(), kind: String::new(), package: b.clone() }, &parse_dpkg_metapackages(&b));
+            let _ = metapackage_blocker(
+                &KernelEntry {
+                    version: a.clone(),
+                    kind: String::new(),
+                    package: b.clone(),
+                },
+                &parse_dpkg_metapackages(&b),
+            );
             let _ = redact(&a, Some(&b));
             for backend in [Backend::Fedora, Backend::Debian, Backend::Arch] {
                 let _ = describe_package(backend, &a);
                 let mut list = vec![a.clone(), b.clone()];
                 sort_packages(backend, &mut list);
             }
-            let entry = KernelEntry { version: a.clone(), kind: "Kernel".into(), package: b.clone() };
-            let installed = vec![entry.clone(), KernelEntry { version: b.clone(), kind: "Kernel".into(), package: a.clone() }];
+            let entry = KernelEntry {
+                version: a.clone(),
+                kind: "Kernel".into(),
+                package: b.clone(),
+            };
+            let installed = vec![
+                entry.clone(),
+                KernelEntry {
+                    version: b.clone(),
+                    kind: "Kernel".into(),
+                    package: a.clone(),
+                },
+            ];
             let _ = check_kernel_removal(&entry, &b, Some(&a), &installed);
-            let _ = confirm_removal(&entry, &[a.clone()], Ok(installed.clone()), CommandResult::new(0, ""));
+            let _ = confirm_removal(
+                &entry,
+                &[a.clone()],
+                Ok(installed.clone()),
+                CommandResult::new(0, ""),
+            );
             let _ = debian_packages_of(&a, &[b.clone(), format!("linux-{a}")]);
             let _ = default_arch(&FakeFs::default().with_cfg(&a, &b));
         }
@@ -1901,17 +2543,31 @@ mod tests {
     #[test]
     fn redacao_tira_credenciais_e_a_pasta_pessoal() {
         let home = Some("/home/rigo");
-        assert_eq!(redact("falhou em /home/rigo/.cache/x", home), "falhou em ~/.cache/x");
-        assert_eq!(redact("baixando https://usuario:senha123@repo.exemplo/x", home), "baixando https://***@repo.exemplo/x");
+        assert_eq!(
+            redact("falhou em /home/rigo/.cache/x", home),
+            "falhou em ~/.cache/x"
+        );
+        assert_eq!(
+            redact("baixando https://usuario:senha123@repo.exemplo/x", home),
+            "baixando https://***@repo.exemplo/x"
+        );
         assert!(!redact("password=abc123 e token: xyz789", None).contains("abc123"));
         assert!(!redact("password=abc123 e token: xyz789", None).contains("xyz789"));
         assert!(!redact("Authorization: Bearer abcdefghijklmnop", None).contains("abcdefghij"));
         assert!(!redact("API_KEY=chave-secreta", None).contains("chave-secreta"));
         assert!(!redact("Bearer abcdefghijklmnop", None).contains("abcdefghij"));
         // texto comum não é alterado
-        assert_eq!(redact("Erro 404: pacote não encontrado", home), "Erro 404: pacote não encontrado");
-        // home vazio ou "/" não pode apagar todas as barras
+        assert_eq!(
+            redact("Erro 404: pacote não encontrado", home),
+            "Erro 404: pacote não encontrado"
+        );
+        // home vazio, "/" ou com barra final
         assert_eq!(redact("/usr/bin", Some("/")), "/usr/bin");
+        assert_eq!(redact("/usr/bin", Some("///")), "/usr/bin");
+        assert_eq!(
+            redact("falhou em /home/rigo/.cache/x", Some("/home/rigo/")),
+            "falhou em ~/.cache/x"
+        );
     }
 
     #[test]
@@ -1926,7 +2582,16 @@ mod tests {
             output: "Error: sem rede\ntoken=SEGREDO",
             home: None,
         });
-        for trecho in ["Frank Core diagnostic", "Version: 1.2.3", "Fedora Linux 45 [fedora] (backend: Fedora)", "Operation: remove kernel", "Exit code: 1", "Could not remove the kernel", "Command output:", "Error: sem rede"] {
+        for trecho in [
+            "Frank Core diagnostic",
+            "Version: 1.2.3",
+            "Fedora Linux 45 [fedora] (backend: Fedora)",
+            "Operation: remove kernel",
+            "Exit code: 1",
+            "Could not remove the kernel",
+            "Command output:",
+            "Error: sem rede",
+        ] {
             assert!(d.contains(trecho), "faltou {trecho:?}\n{d}");
         }
         assert!(!d.contains("SEGREDO"), "o segredo vazou:\n{d}");
@@ -1934,7 +2599,16 @@ mod tests {
 
     #[test]
     fn diagnostico_sem_codigo_nem_saida_nao_inventa_nada() {
-        let d = build_diagnostic(&Diagnostic { operation: "read installed kernels", app_version: "1", system: "X", backend: "Arch", status: None, message: "falhou", output: "  ", home: None });
+        let d = build_diagnostic(&Diagnostic {
+            operation: "read installed kernels",
+            app_version: "1",
+            system: "X",
+            backend: "Arch",
+            status: None,
+            message: "falhou",
+            output: "  ",
+            home: None,
+        });
         assert!(d.contains("Exit code: not available"));
         assert!(!d.contains("Command output:"));
     }
@@ -1942,7 +2616,16 @@ mod tests {
     #[test]
     fn diagnostico_corta_saida_enorme_mantendo_o_final() {
         let saida = format!("{}FIM-DO-ERRO", "x".repeat(50_000));
-        let d = build_diagnostic(&Diagnostic { operation: "o", app_version: "1", system: "X", backend: "Arch", status: Some(2), message: "m", output: &saida, home: None });
+        let d = build_diagnostic(&Diagnostic {
+            operation: "o",
+            app_version: "1",
+            system: "X",
+            backend: "Arch",
+            status: Some(2),
+            message: "m",
+            output: &saida,
+            home: None,
+        });
         assert!(d.contains("FIM-DO-ERRO") && d.contains("[...cut...]"));
         assert!(d.chars().count() < 21_000);
     }
@@ -1956,16 +2639,30 @@ mod tests {
         linux-image-rt-amd64\tdeinstall ok config-files\tlinux-image-6.12.57+deb13-rt-amd64\n";
 
     fn deb_entry(version: &str) -> KernelEntry {
-        KernelEntry { version: version.into(), kind: "Debian".into(), package: format!("linux-image-{version}") }
+        KernelEntry {
+            version: version.into(),
+            kind: "Debian".into(),
+            package: format!("linux-image-{version}"),
+        }
     }
 
     #[test]
     fn metapacotes_do_debian_e_do_ubuntu_sao_lidos() {
         let metas = parse_dpkg_metapackages(DEBIAN_METAS);
         let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, ["linux-image-amd64", "linux-image-generic"], "versionados e desinstalados ficam de fora");
+        assert_eq!(
+            names,
+            ["linux-image-amd64", "linux-image-generic"],
+            "versionados e desinstalados ficam de fora"
+        );
         assert_eq!(metas[0].targets, ["linux-image-6.12.57+deb13-amd64"]);
-        assert_eq!(metas[1].targets, ["linux-image-6.8.0-31-generic", "linux-image-unsigned-6.8.0-31-generic"]);
+        assert_eq!(
+            metas[1].targets,
+            [
+                "linux-image-6.8.0-31-generic",
+                "linux-image-unsigned-6.8.0-31-generic"
+            ]
+        );
     }
 
     #[test]
@@ -1975,21 +2672,50 @@ mod tests {
         let older = deb_entry("6.12.48+deb13-amd64");
         let why = metapackage_blocker(&newest, &metas).expect("o mais novo é acompanhado");
         assert!(why.contains("linux-image-amd64") && why.contains("stop receiving new kernels"));
-        assert_eq!(metapackage_blocker(&older, &metas), None, "kernel antigo pode sair");
+        assert_eq!(
+            metapackage_blocker(&older, &metas),
+            None,
+            "kernel antigo pode sair"
+        );
         assert_eq!(metapackage_blocker(&newest, &[]), None);
     }
 
     #[test]
     fn regra_completa_junta_as_gerais_e_a_dos_metapacotes() {
         let metas = parse_dpkg_metapackages(DEBIAN_METAS);
-        let installed = vec![deb_entry("6.12.57+deb13-amd64"), deb_entry("6.12.48+deb13-amd64"), deb_entry("6.1.0-13-amd64")];
+        let installed = vec![
+            deb_entry("6.12.57+deb13-amd64"),
+            deb_entry("6.12.48+deb13-amd64"),
+            deb_entry("6.1.0-13-amd64"),
+        ];
         // O mais novo NÃO está em execução: as regras gerais deixam, mas o metapacote bloqueia.
-        let v = check_kernel_removal_full(&installed[0], "6.12.48+deb13-amd64", None, &installed, &metas);
+        let v = check_kernel_removal_full(
+            &installed[0],
+            "6.12.48+deb13-amd64",
+            None,
+            &installed,
+            &metas,
+        );
         assert!(!v.allowed && v.reason.contains("metapackage"));
         // O mais antigo pode.
-        assert!(check_kernel_removal_full(&installed[2], "6.12.48+deb13-amd64", None, &installed, &metas).allowed);
+        assert!(
+            check_kernel_removal_full(
+                &installed[2],
+                "6.12.48+deb13-amd64",
+                None,
+                &installed,
+                &metas
+            )
+            .allowed
+        );
         // A regra geral continua mandando primeiro (kernel em execução).
-        let v = check_kernel_removal_full(&installed[1], "6.12.48+deb13-amd64", None, &installed, &metas);
+        let v = check_kernel_removal_full(
+            &installed[1],
+            "6.12.48+deb13-amd64",
+            None,
+            &installed,
+            &metas,
+        );
         assert!(!v.allowed && v.reason.contains("running"), "{}", v.reason);
     }
 
@@ -2018,9 +2744,17 @@ mod tests {
         assert!(VANILLA_STABLE_COMMAND.contains("copr enable @kernel-vanilla/stable"));
         assert!(VANILLA_STABLE_COMMAND.contains("allow_vendor_change=1 upgrade"));
         // O rpm precisa receber `\n` (barra + n), exatamente como na página oficial, e não `\\n`.
-        assert!(VANILLA_STABLE_COMMAND.contains("--qf '%{name}\\n'"), "{VANILLA_STABLE_COMMAND}");
+        assert!(
+            VANILLA_STABLE_COMMAND.contains("--qf '%{name}\\n'"),
+            "{VANILLA_STABLE_COMMAND}"
+        );
         assert!(!VANILLA_STABLE_COMMAND.contains("\\\\n"));
-        let ok = std::process::Command::new("bash").arg("-n").arg("-c").arg(VANILLA_STABLE_COMMAND).output().unwrap();
+        let ok = std::process::Command::new("bash")
+            .arg("-n")
+            .arg("-c")
+            .arg(VANILLA_STABLE_COMMAND)
+            .output()
+            .unwrap();
         assert!(ok.status.success());
         // Nunca remove nada.
         assert!(!VANILLA_STABLE_COMMAND.contains("remove"));
@@ -2028,9 +2762,21 @@ mod tests {
 
     #[test]
     fn catalogo_por_distro() {
-        let ids = |b| backend_capabilities(b).extra_kernels.iter().map(|e| e.id).collect::<Vec<_>>();
-        assert_eq!(ids(Backend::Debian), [ExtraId::DebianBackports, ExtraId::XanMod, ExtraId::Liquorix]);
-        assert_eq!(ids(Backend::Fedora), [ExtraId::CachyOs, ExtraId::VanillaStable]);
+        let ids = |b| {
+            backend_capabilities(b)
+                .extra_kernels
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(Backend::Debian),
+            [ExtraId::DebianBackports, ExtraId::XanMod, ExtraId::Liquorix]
+        );
+        assert_eq!(
+            ids(Backend::Fedora),
+            [ExtraId::CachyOs, ExtraId::VanillaStable]
+        );
         assert_eq!(ids(Backend::Arch), [ExtraId::Zen]);
         assert!(ids(Backend::Atomic).is_empty() && ids(Backend::Unknown).is_empty());
     }
@@ -2046,11 +2792,28 @@ mod tests {
     }
 
     #[test]
+    fn bloqueio_de_seguranca_e_tipado_e_nao_inferido_pelo_texto() {
+        let safety = CommandResult::safety_block("Kernel is running; refusing to remove it.");
+        assert!(safety.is_safety_block());
+        assert!(
+            !CommandResult::new(1, "Refusing to remove package: dependency conflict.")
+                .is_safety_block()
+        );
+        assert!(!CommandResult::new(0, "").is_safety_block());
+    }
+
+    #[test]
     fn falha_corta_a_saida_longa() {
         let r = CommandResult::new(1, "x".repeat(500));
         let msg = format_failure("Could not remove the kernel (code %d)%s", &r);
         assert!(msg.contains("code 1") && msg.ends_with('…') && msg.chars().count() < 260);
-        assert_eq!(format_failure("Could not remove the kernel (code %d)%s", &CommandResult::new(2, "")), "Could not remove the kernel (code 2)");
+        assert_eq!(
+            format_failure(
+                "Could not remove the kernel (code %d)%s",
+                &CommandResult::new(2, "")
+            ),
+            "Could not remove the kernel (code 2)"
+        );
     }
 }
 
@@ -2080,7 +2843,12 @@ pub mod fake_fs {
         }
 
         pub fn with_cfg(mut self, a: &str, b: &str) -> Self {
-            for path in ["/etc/default/grub", "/boot/loader/loader.conf", "/boot/efi/loader.conf", "/boot/limine/limine.conf"] {
+            for path in [
+                "/etc/default/grub",
+                "/boot/loader/loader.conf",
+                "/boot/efi/loader.conf",
+                "/boot/limine/limine.conf",
+            ] {
                 self.files.insert(path.into(), format!("{a}\n{b}"));
             }
             self
@@ -2096,7 +2864,11 @@ pub mod fake_fs {
         }
         fn is_dir(&self, path: &str) -> bool {
             self.dirs.iter().any(|d| d == path)
-                || self.files.keys().chain(self.unreadable.iter()).any(|f| f.starts_with(&format!("{path}/")))
+                || self
+                    .files
+                    .keys()
+                    .chain(self.unreadable.iter())
+                    .any(|f| f.starts_with(&format!("{path}/")))
         }
         fn list(&self, dir: &str) -> Vec<String> {
             let mut out: Vec<String> = self
