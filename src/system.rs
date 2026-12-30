@@ -1,5 +1,5 @@
-//! Camada de sistema: log, sessão privilegiada (`pkexec`), consultas e as ações
-//! que mudam o sistema, para Fedora, Debian/Ubuntu e Arch. Nada aqui toca em GTK.
+//! Camada de sistema: sessão privilegiada (`pkexec`), consultas e ações que
+//! mudam o sistema, para Fedora e Debian/Ubuntu. Nada aqui toca em GTK.
 //!
 //! Funções bloqueantes: chame sempre de uma thread de segundo plano.
 
@@ -9,9 +9,8 @@ use crate::logic::{
     self, Capabilities, CommandResult, DefaultRead, ExtraId, Fs, KernelEntry, RemovalVerdict,
 };
 use crate::scripts;
-use std::fmt::Display;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -32,6 +31,10 @@ pub const PACKAGE_TIMEOUT: u64 = 3600;
 pub const PACKAGE_KILL_GRACE: u64 = 120;
 /// Quanto esperar o usuário digitar a senha no polkit.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
+/// Limite de captura por operação. Os pipes continuam sendo drenados após o
+/// limite para impedir deadlock, mas a UI/diagnóstico não acumula logs ilimitados.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CAPTURED_LINE_BYTES: usize = 64 * 1024;
 /// Prazo das consultas de leitura (rpm, dnf repoquery, dpkg-query, uname): sem
 /// rede o gerenciador pode esperar para sempre e o botão ficaria travado.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -81,7 +84,23 @@ pub fn pkexec_available() -> bool {
     binary_in_path("pkexec")
 }
 
-/// Leitura de arquivos do sistema real, para o bootloader do Arch e para a aba Fontes.
+/// Fedora 45 usa DNF5. Prefere o comando compatível `dnf`, mas aceita o nome
+/// explícito `dnf5` quando a instalação não fornece o alias.
+fn fedora_dnf_binary() -> &'static str {
+    fedora_dnf_binary_from(binary_in_path("dnf"), binary_in_path("dnf5"))
+}
+
+fn fedora_dnf_binary_from(has_dnf: bool, has_dnf5: bool) -> &'static str {
+    if has_dnf {
+        "dnf"
+    } else if has_dnf5 {
+        "dnf5"
+    } else {
+        "dnf"
+    }
+}
+
+/// Leitura de arquivos do sistema real para a aba Fontes.
 /// `FRANK_CORE_FS_ROOT` (gancho de teste) aponta uma árvore falsa no lugar de `/`.
 pub struct RealFs {
     root: Option<PathBuf>,
@@ -134,7 +153,7 @@ impl Fs for RealFs {
 /// Fontes de kernel deste sistema. Só lê arquivos de configuração: roda sem root, sem rede e
 /// sem chamar o gerenciador de pacotes.
 pub fn scan_sources(backend: Backend, debian_proper: bool) -> crate::sources::Report {
-    crate::sources::scan_for(backend, &RealFs::new(), &binary_in_path, debian_proper)
+    crate::sources::scan_for(backend, &RealFs::new(), debian_proper)
 }
 
 // ------------------------------------------------------------------ sessão root
@@ -156,6 +175,9 @@ pub struct RootSession {
     /// Pid da sessão atual (0 = nenhuma), fora do Mutex para o `shutdown`
     /// conseguir matar a sessão mesmo com um comando em andamento.
     pid: Arc<AtomicU32>,
+    /// Se uma transação de pacotes foi morta por timeout, bloqueia novas ações
+    /// nesta sessão até o app ser reiniciado e o gerenciador ser verificado.
+    package_manager_interrupted: Arc<std::sync::atomic::AtomicBool>,
     /// Comando que abre a sessão elevada (`pkexec bash ...`); os testes trocam por um `bash` comum.
     argv: Vec<String>,
 }
@@ -179,6 +201,7 @@ impl RootSession {
         Self {
             inner: Arc::new(Mutex::new(None)),
             pid: Arc::new(AtomicU32::new(0)),
+            package_manager_interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             argv,
         }
     }
@@ -212,26 +235,45 @@ impl RootSession {
 
         // Thread leitora: assim a espera por uma resposta tem prazo de verdade
         // (recv_timeout), inclusive enquanto o polkit espera a senha.
-        let (sender, lines) = mpsc::channel::<Option<String>>();
+        // Canal limitado: se o processo privilegiado despejar logs muito
+        // rapidamente, o leitor bloqueia em vez de enfileirar memória sem limite.
+        let (sender, lines) = mpsc::sync_channel::<Option<String>>(64);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
+            let mut chunk = [0u8; 8192];
+            let mut line = Vec::with_capacity(4096);
+            let mut line_truncated = false;
             loop {
-                let mut raw = Vec::new();
-                match reader.read_until(b'\n', &mut raw) {
+                let count = match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => {
+                        if !line.is_empty() || line_truncated {
+                            if line_truncated {
+                                line.extend_from_slice(b" [line truncated]");
+                            }
+                            let _ = sender.send(Some(String::from_utf8_lossy(&line).into_owned()));
+                        }
                         let _ = sender.send(None);
                         break;
                     }
-                    Ok(_) => {
-                        if raw.last() == Some(&b'\n') {
-                            raw.pop();
+                    Ok(count) => count,
+                };
+                for byte in &chunk[..count] {
+                    if *byte == b'\n' {
+                        if line_truncated {
+                            line.extend_from_slice(b" [line truncated]");
                         }
                         if sender
-                            .send(Some(String::from_utf8_lossy(&raw).into_owned()))
+                            .send(Some(String::from_utf8_lossy(&line).into_owned()))
                             .is_err()
                         {
-                            break;
+                            return;
                         }
+                        line.clear();
+                        line_truncated = false;
+                    } else if line.len() < MAX_CAPTURED_LINE_BYTES {
+                        line.push(*byte);
+                    } else {
+                        line_truncated = true;
                     }
                 }
             }
@@ -288,7 +330,25 @@ impl RootSession {
     /// Roda `command` (uma linha de shell) como root. Devolve (status, saída com
     /// stdout e stderr juntos).
     pub fn run(&self, command: &str, timeout: u64, kill_after: u64) -> CommandResult {
+        self.run_inner(command, timeout, kill_after, false)
+    }
+
+    fn run_inner(
+        &self,
+        command: &str,
+        timeout: u64,
+        kill_after: u64,
+        package_operation: bool,
+    ) -> CommandResult {
         let mut guard = self.lock();
+        // Recheck while holding the mutex: another thread may have timed out a
+        // package transaction while this caller was waiting for the session.
+        if self.package_manager_interrupted.load(Ordering::SeqCst) {
+            return CommandResult::new(
+                125,
+                tr("A previous package-manager operation timed out. Further privileged actions are blocked in this session. Close the app, inspect/recover the package manager, then reopen it."),
+            );
+        }
         if guard.is_none() {
             match self.spawn() {
                 Ok(session) => *guard = Some(session),
@@ -300,7 +360,7 @@ impl RootSession {
         let marker = new_marker("END");
         let command = logic::with_apt_lock_wait(command);
         let line = format!(
-            "timeout -k {kill_after} {timeout} bash -c {} </dev/null\necho {marker}:$?\n",
+            "timeout -k {kill_after} {timeout} bash -c {} </dev/null\nprintf '\\n%s:%s\\n' {marker} \"$?\"\n",
             logic::shell_quote(&command)
         );
         let session = guard.as_mut().expect("sessão recém-criada");
@@ -310,10 +370,21 @@ impl RootSession {
             .and_then(|_| session.stdin.flush())
             .is_err()
         {
-            // A sessão morreu (ex.: usuário cancelou a senha). Descarta e deixa a
-            // próxima chamada recriar do zero.
+            // Uma escrita pode falhar depois de enviar apenas parte da linha. Para
+            // consultas isso encerra a sessão; para transações, não sabemos se o
+            // shell chegou a iniciar o gerenciador, então o estado fica bloqueado.
+            if package_operation {
+                self.package_manager_interrupted
+                    .store(true, Ordering::SeqCst);
+            }
             self.drop_session(&mut guard);
-            return CommandResult::new(126, tr("Privileged session ended (password cancelled?)."));
+            let mut message =
+                tr("Privileged session ended before the command status could be confirmed.");
+            if package_operation {
+                message.push('\n');
+                message.push_str(&tr("Package-manager state is unknown because the privileged command could not be confirmed. Further privileged actions are blocked; close the app, inspect/recover the package manager, then reopen it."));
+            }
+            return CommandResult::new(126, message);
         }
 
         // Margem além do `timeout` interno, que é quem realmente mata o comando.
@@ -321,6 +392,12 @@ impl RootSession {
         let (mut lines, status, why) = read_until(&session.lines, &marker, deadline);
         match status {
             None => {
+                if package_operation {
+                    // Sem marcador não há confirmação de como a transação terminou.
+                    // Trate EOF/timeout como estado potencialmente interrompido.
+                    self.package_manager_interrupted
+                        .store(true, Ordering::SeqCst);
+                }
                 self.drop_session(&mut guard);
                 lines.push(if why == "timeout" {
                     trf(
@@ -330,12 +407,22 @@ impl RootSession {
                 } else {
                     tr("(privileged session ended unexpectedly)")
                 });
+                if package_operation {
+                    lines.push(tr(
+                        "Package-manager state is unknown because the privileged session ended before returning a status. Further privileged actions are blocked; close the app, inspect/recover the package manager, then reopen it.",
+                    ));
+                }
                 CommandResult::new(126, lines.join("\n"))
             }
             Some(code) => {
-                if code == 124 {
+                if code == 124 || code == 137 {
+                    if package_operation {
+                        self.package_manager_interrupted
+                            .store(true, Ordering::SeqCst);
+                    }
+                    self.drop_session(&mut guard);
                     lines.push(trf(
-                        "(timed out after %ss — command cancelled)",
+                        "(timed out after %ss — privileged session closed; if this was a package operation, verify the package manager before retrying)",
                         &[&timeout],
                     ));
                 }
@@ -351,7 +438,7 @@ impl RootSession {
 
     /// Operação do gerenciador de pacotes, com prazo longo.
     pub fn run_pkg(&self, command: &str) -> CommandResult {
-        self.run(command, PACKAGE_TIMEOUT, PACKAGE_KILL_GRACE)
+        self.run_inner(command, PACKAGE_TIMEOUT, PACKAGE_KILL_GRACE, true)
     }
 
     /// Encerra a sessão. Não pode travar a janela: se um comando root está em
@@ -396,36 +483,102 @@ fn read_until(
     marker: &str,
     deadline: Instant,
 ) -> (Vec<String>, Option<i32>, &'static str) {
+    fn finish(
+        mut out: Vec<String>,
+        status: Option<i32>,
+        why: &'static str,
+        truncated: bool,
+    ) -> (Vec<String>, Option<i32>, &'static str) {
+        if truncated {
+            out.push("[output truncated after 2 MiB]".to_owned());
+        }
+        (out, status, why)
+    }
+
     let mut out = Vec::new();
+    let mut captured = 0usize;
+    let mut truncated = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return (out, None, "timeout");
+            return finish(out, None, "timeout", truncated);
         }
         match lines.recv_timeout(remaining) {
             Ok(Some(text)) => {
-                if let Some(at) = text.find(marker) {
-                    let after = &text[at + marker.len()..];
+                // O marcador precisa ser a linha inteira no formato exato. O
+                // comando de origem sempre o imprime numa nova linha.
+                if let Some(after) = text.strip_prefix(marker) {
                     if let Some(code) = after
                         .strip_prefix(':')
-                        .and_then(|c| c.trim().parse::<i32>().ok())
+                        .and_then(|value| value.parse::<i32>().ok())
                     {
-                        let pre = &text[..at];
-                        if !pre.is_empty() {
-                            out.push(pre.to_owned());
+                        // O marcador é precedido por newline para ser uma linha exata.
+                        // Remove somente a linha vazia que esse delimitador acrescenta.
+                        if out.last().is_some_and(String::is_empty) {
+                            out.pop();
                         }
-                        return (out, Some(code), "");
+                        return finish(out, Some(code), "", truncated);
                     }
                 }
-                out.push(text);
+                let separator_bytes = if out.is_empty() { 0 } else { 1 };
+                let available = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(captured);
+                if text.is_empty() {
+                    if available >= separator_bytes {
+                        out.push(String::new());
+                        captured += separator_bytes;
+                    } else {
+                        truncated = true;
+                    }
+                } else if available > separator_bytes {
+                    let payload_budget = available - separator_bytes;
+                    let mut keep = text.len().min(payload_budget);
+                    while !text.is_char_boundary(keep) {
+                        keep -= 1;
+                    }
+                    if keep > 0 {
+                        out.push(text[..keep].to_owned());
+                        captured += separator_bytes + keep;
+                    }
+                    if keep < text.len() {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
             }
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => return (out, None, "eof"),
-            Err(RecvTimeoutError::Timeout) => return (out, None, "timeout"),
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                return finish(out, None, "eof", truncated)
+            }
+            Err(RecvTimeoutError::Timeout) => return finish(out, None, "timeout", truncated),
         }
     }
 }
 
 // ------------------------------------------------------------------ comandos comuns
+
+/// Lê completamente um pipe para não bloquear o filho, armazenando no máximo
+/// 2 MiB por stream. A parte excedente é descartada, não acumulada em memória.
+fn read_capped<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut stored = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let available = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(stored.len());
+        let keep = count.min(available);
+        stored.extend_from_slice(&chunk[..keep]);
+        if keep < count {
+            truncated = true;
+        }
+    }
+    if truncated {
+        stored.extend_from_slice(b"\n[output truncated after 2 MiB]");
+    }
+    stored
+}
 
 /// Roda um comando sem privilégio, com prazo. Junta stdout e stderr.
 fn run_split(program: &str, args: &[&str], timeout: Duration) -> (CommandResult, String) {
@@ -455,18 +608,10 @@ fn run_split(program: &str, args: &[&str], timeout: Duration) -> (CommandResult,
         }
     };
     let pid = child.id();
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
-    let out_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let err_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
-    });
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let out_thread = thread::spawn(move || read_capped(stdout));
+    let err_thread = thread::spawn(move || read_capped(stderr));
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -574,23 +719,27 @@ pub struct System {
     pub distro: Distro,
     pub backend: Backend,
     pub root: RootSession,
+    /// Serializa o ciclo inteiro de preflight + remoção dentro deste processo.
+    /// O lock do gerenciador continua sendo a autoridade para transações externas.
+    removal_lock: Arc<Mutex<()>>,
 }
 
 impl System {
     pub fn new() -> Self {
         let distro = Distro::detect();
-        let backend = distro.backend(binary_in_path);
+        let backend = distro.backend();
         let root = RootSession::new();
         Self {
             distro,
             backend,
             root,
+            removal_lock: Arc::new(Mutex::new(())),
         }
     }
 
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = logic::capabilities(self.backend, pkexec_available());
-        // O backports é do Debian estável (bookworm, trixie): não existe para testing/sid nem para derivadas.
+        // O backports só aparece em lançamentos estáveis numerados do Debian; testing/sid e derivadas ficam de fora.
         if !self.distro.is_debian_stable() {
             caps.extra_kernels
                 .retain(|e| e.id != ExtraId::DebianBackports);
@@ -601,35 +750,58 @@ impl System {
     /// Kernels instalados. `Err` quando a consulta falha: "o gerenciador deu erro"
     /// não é "não há kernels", e a tela afirmava "0 kernels" sem aviso.
     pub fn installed_kernels(&self) -> Result<Vec<KernelEntry>, QueryError> {
+        const TRUNCATED: &str = "[output truncated after 2 MiB]";
         match self.backend {
             Backend::Fedora => {
-                let r = run_command(
+                let (result, inventory) = run_split(
                     "rpm",
-                    &["-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}.%{ARCH}\\n"],
+                    &[
+                        "-qa",
+                        "kernel*",
+                        "--qf",
+                        "%{NAME}\\t%{VERSION}-%{RELEASE}.%{ARCH}\\n",
+                    ],
                     QUERY_TIMEOUT,
                 );
-                if !r.success() {
-                    return Err(query_error(&tr("the package manager"), &r));
+                if !result.success() || inventory.contains(TRUNCATED) {
+                    let failure = if result.success() {
+                        CommandResult::new(
+                            1,
+                            format!(
+                                "{}\n{}",
+                                tr("The installed-kernel query returned truncated output; refusing to treat the inventory as complete."),
+                                result.output
+                            ),
+                        )
+                    } else {
+                        result
+                    };
+                    return Err(query_error(&tr("the package manager"), &failure));
                 }
-                Ok(logic::parse_rpm_kernels(&r.output))
+                Ok(logic::parse_rpm_kernels(&inventory))
             }
             Backend::Debian => {
                 let r = run_command(
                     "dpkg-query",
-                    &["-W", "-f=${Package}\\t${Status}\\n", "linux-image-*"],
+                    &["-W", "-f=${Package}\t${Status}\n", "linux-image-*"],
                     QUERY_TIMEOUT,
                 );
-                if !r.success() {
-                    return Err(query_error(&tr("the package manager"), &r));
+                if !r.success() || r.output.contains(TRUNCATED) {
+                    let failure = if r.success() {
+                        CommandResult::new(
+                            1,
+                            format!(
+                                "{}\n{}",
+                                tr("The installed-kernel query returned truncated output; refusing to treat the inventory as complete."),
+                                r.output
+                            ),
+                        )
+                    } else {
+                        r
+                    };
+                    return Err(query_error(&tr("the package manager"), &failure));
                 }
                 Ok(logic::parse_dpkg_kernels(&r.output))
-            }
-            Backend::Arch => {
-                let r = run_command("pacman", &["-Q"], QUERY_TIMEOUT);
-                if !r.success() {
-                    return Err(query_error(&tr("the package manager"), &r));
-                }
-                Ok(logic::parse_pacman_kernels(&r.output))
             }
             _ => Ok(Vec::new()),
         }
@@ -674,13 +846,13 @@ impl System {
                 args.extend(logic::FEDORA_KERNEL_NAMES);
                 // Primeiro só o cache local (quase instantâneo); só vai à rede se
                 // o cache não tiver nada aproveitável.
-                let cached = run_command("dnf", &args, QUERY_TIMEOUT);
+                let cached = run_command(fedora_dnf_binary(), &args, QUERY_TIMEOUT);
                 let result = if cached.success() && !cached.output.trim().is_empty() {
                     cached
                 } else {
                     let mut args = vec!["repoquery", "--available", "--qf", qf];
                     args.extend(logic::FEDORA_KERNEL_NAMES);
-                    run_command("dnf", &args, QUERY_TIMEOUT)
+                    run_command(fedora_dnf_binary(), &args, QUERY_TIMEOUT)
                 };
                 let packages = logic::parse_available_fedora(&result.output);
                 (result, packages)
@@ -688,37 +860,30 @@ impl System {
             Backend::Debian => {
                 let result = run_command(
                     "apt-cache",
-                    &["search", "--names-only", "^linux-image-[0-9]"],
+                    &["search", "--names-only", "^linux-image-(unsigned-)?[0-9]"],
                     QUERY_TIMEOUT,
                 );
                 let packages = logic::parse_available_debian(&result.output);
                 (result, packages)
             }
-            Backend::Arch => {
-                let pattern = format!("^{}$", logic::ARCH_SEARCH_BODY);
-                let result = run_command("pacman", &["-Ss", &pattern], QUERY_TIMEOUT);
-                let packages = logic::parse_available_arch(&result.output);
-                (result, packages)
-            }
             _ => return Ok(Vec::new()),
         };
-        if packages.is_empty() && !result.success() {
+        if !result.success() {
             return Err(query_error(&tr("the package manager"), &result));
         }
         let mut packages = packages;
         logic::sort_packages(self.backend, &mut packages);
-        // O dnf5/apt/pacman mostram pacotes que já estão instalados: some com eles para
+        // O dnf5/apt podem mostrar pacotes que já estão instalados: some com eles para
         // ninguém reinstalar/baixar o mesmo kernel sem querer.
-        if let Ok(installed) = self.installed_kernels() {
-            packages = logic::hide_installed(self.backend, packages, &installed);
-        }
+        let installed = self.installed_kernels()?;
+        packages = logic::hide_installed(self.backend, packages, &installed);
         Ok(packages)
     }
 
     // ---------------------------------------------------------- kernel padrão
 
     /// Lê o kernel padrão do bootloader. Fedora e Debian precisam de root
-    /// (`grubby`/`grub-editenv`); no Arch é leitura de arquivo, sem senha.
+    /// (`grubby`/`grub-editenv`).
     pub fn read_default_kernel(&self) -> DefaultRead {
         match self.backend {
             Backend::Fedora => {
@@ -750,20 +915,6 @@ impl System {
                     return DefaultRead::Unavailable(tr("GRUB has no recognizable saved kernel entry; refusing to assume which kernel boots by default."));
                 }
                 DefaultRead::Known(parsed)
-            }
-            Backend::Arch => {
-                // O Frank Core não DEFINE o padrão no Arch (quem define é o
-                // bootloader), mas precisa saber QUAL é para não deixar remover
-                // esse.
-                let (bootloader, default) = logic::default_arch(&RealFs::new());
-                match (bootloader, default) {
-                    (Some(_), Some(version)) if !version.trim().is_empty() => DefaultRead::Known(Some(version)),
-                    (Some(name), _) => DefaultRead::Unavailable(trf(
-                        "Could not determine the default kernel from %s; refusing to assume that no kernel is protected.",
-                        &[&name as &dyn Display],
-                    )),
-                    (None, _) => DefaultRead::Unavailable(tr("Could not identify the bootloader; refusing to assume that no kernel is protected.")),
-                }
             }
             _ => DefaultRead::Known(None),
         }
@@ -809,30 +960,28 @@ impl System {
 
     // ---------------------------------------------------------- remoção
 
-    /// Remove um kernel. Toda a regra vive em `check_kernel_removal` e é reavaliada
-    /// AQUI, no instante exato do comando destrutivo, lendo o estado do sistema de
-    /// novo: a interface também consulta, mas o estado muda entre ver o botão e
-    /// clicar nele.
+    /// Remove um kernel. A política é reavaliada imediatamente antes de chamar o
+    /// gerenciador e os pacotes-alvo são endereçados por identidade exata. Não é
+    /// uma transação atômica com mudanças externas de bootloader/inventário: o lock
+    /// do gerenciador protege a transação de pacotes, não toda a máquina.
     pub fn remove_kernel(&self, entry: &KernelEntry) -> CommandResult {
+        // Duas remoções simultâneas poderiam aprovar o mesmo fallback antes de
+        // qualquer uma executar. Serializa o preflight e a transação no app.
+        let _operation = self
+            .removal_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let verdict = self.authoritative_removal_check(entry);
         if !verdict.allowed {
-            return CommandResult::safety_block(verdict.reason);
+            return CommandResult::new(1, verdict.reason);
         }
-        self.remove_kernel_packages(entry)
-    }
-
-    /// Remove o kernel sem a verificação normal, somente depois de uma confirmação
-    /// explícita na interface. Esta exceção pode deixar a máquina sem boot, remover
-    /// o kernel escolhido pelo bootloader ou quebrar o acompanhamento por metapacote.
-    pub fn remove_kernel_forced(&self, entry: &KernelEntry) -> CommandResult {
         self.remove_kernel_packages(entry)
     }
 
     fn remove_kernel_packages(&self, entry: &KernelEntry) -> CommandResult {
         let (result, targeted) = match self.backend {
-            Backend::Fedora => self.remove_fedora(&entry.version),
+            Backend::Fedora => self.remove_fedora(&entry.package, &entry.version),
             Backend::Debian => self.remove_debian(&entry.version),
-            Backend::Arch => self.remove_arch(&entry.package),
             _ => {
                 return CommandResult::new(
                     1,
@@ -865,6 +1014,15 @@ impl System {
                 };
             }
         };
+        if !installed
+            .iter()
+            .any(|current| current.package == entry.package && current.version == entry.version)
+        {
+            return RemovalVerdict {
+                allowed: false,
+                reason: tr("The selected kernel is no longer installed or its package identity changed; refresh the kernel list before removing anything."),
+            };
+        }
         let default = match self.read_default_kernel() {
             DefaultRead::Known(version) => version,
             // Falha FECHADO: sem saber o que o bootloader aponta, não dá para
@@ -894,19 +1052,30 @@ impl System {
         logic::check_kernel_removal_full(entry, &running, default.as_deref(), &installed, &metas)
     }
 
-    fn remove_fedora(&self, version: &str) -> (CommandResult, Vec<String>) {
-        let listed = run_command(
+    fn remove_fedora(&self, core_package: &str, version: &str) -> (CommandResult, Vec<String>) {
+        let (listed, inventory) = run_split(
             "rpm",
-            &["-qa", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n"],
+            &[
+                "-qa",
+                "--qf",
+                "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\n",
+            ],
             QUERY_TIMEOUT,
         );
-        if !listed.success() {
+        if !listed.success() || !logic::rpm_inventory_is_valid(&inventory) {
             return (
-                CommandResult::new(1, tr("Could not list the installed rpm packages.")),
+                CommandResult::new(
+                    1,
+                    format!(
+                        "{}\n{}",
+                        tr("Could not obtain a complete, structured RPM inventory; refusing to remove a kernel."),
+                        listed.output
+                    ),
+                ),
                 vec![],
             );
         }
-        let candidates = logic::removal_candidates(&listed.output, version);
+        let candidates = logic::removal_candidates(&inventory, core_package, version);
         if candidates.is_empty() {
             return (
                 CommandResult::new(
@@ -921,17 +1090,70 @@ impl System {
             .map(|p| logic::shell_quote(p))
             .collect::<Vec<_>>()
             .join(" ");
-        (
-            self.root.run_pkg(&format!("dnf remove -y {quoted}")),
-            candidates,
-        )
+        let before = logic::rpm_package_specs(&inventory);
+        // DNF4 tinha o alias remove-nevra, removido no DNF5. As specs passadas
+        // aqui são NEVRA completas, então `remove` mantém a identidade exata nos dois.
+        let mut result = self.root.run_pkg(&format!(
+            "{} remove -y --setopt=clean_requirements_on_remove=False {quoted}",
+            fedora_dnf_binary()
+        ));
+        if result.success() {
+            let (checked, after_inventory) = run_split(
+                "rpm",
+                &[
+                    "-qa",
+                    "--qf",
+                    "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\n",
+                ],
+                QUERY_TIMEOUT,
+            );
+            if !checked.success() || !logic::rpm_inventory_is_valid(&after_inventory) {
+                result = CommandResult::new(
+                    1,
+                    format!(
+                        "{}\n{}",
+                        result.output,
+                        format!(
+                            "{}\n{}",
+                            tr("The package operation may have completed, but the RPM inventory could not be re-read completely. Its result is unverified; inspect the package manager before retrying."),
+                            checked.output
+                        )
+                    ),
+                );
+            } else {
+                let after = logic::rpm_package_specs(&after_inventory);
+                let audit = logic::audit_rpm_removal(&before, &after, &candidates);
+                if !audit.still_installed.is_empty() || !audit.unexpected_removed.is_empty() {
+                    let mut details = Vec::new();
+                    if !audit.still_installed.is_empty() {
+                        details.push(trf(
+                            "Target RPM packages remain installed: %s.",
+                            &[&audit.still_installed.join(", ")],
+                        ));
+                    }
+                    if !audit.unexpected_removed.is_empty() {
+                        details.push(trf(
+                            "Unexpected additional RPM packages were removed: %s.",
+                            &[&audit.unexpected_removed.join(", ")],
+                        ));
+                    }
+                    details.push(tr("The package transaction may have partially changed the system; inspect RPM and the bootloader before retrying."));
+                    result =
+                        CommandResult::new(1, format!("{}\n{}", result.output, details.join("\n")));
+                }
+            }
+        }
+        // A auditoria do inventário RPM acima já verifica todos os NEVRA-alvos.
+        // Não passe somente `kernel-core` à confirmação genérica: outra versão
+        // do mesmo pacote pode (e normalmente deve) continuar instalada.
+        (result, vec![])
     }
 
     fn remove_debian(&self, version: &str) -> (CommandResult, Vec<String>) {
         let listed = run_command("dpkg-query", &["-W", "-f=${Package}\\n"], QUERY_TIMEOUT);
-        if !listed.success() {
+        if !listed.success() || listed.output.contains("[output truncated after 2 MiB]") {
             return (
-                CommandResult::new(1, tr("Could not list the installed packages (dpkg).")),
+                CommandResult::new(1, tr("Could not obtain a complete list of installed packages (dpkg); refusing to remove a kernel.")),
                 vec![],
             );
         }
@@ -966,24 +1188,14 @@ impl System {
         )
     }
 
-    fn remove_arch(&self, package: &str) -> (CommandResult, Vec<String>) {
-        if package.is_empty() {
-            return (CommandResult::new(1, tr("Unknown package name.")), vec![]);
-        }
-        (
-            self.root.run_pkg(&format!(
-                "pacman -R --noconfirm {}",
-                logic::shell_quote(package)
-            )),
-            vec![package.to_owned()],
-        )
-    }
-
     // ---------------------------------------------------------- atualizações
 
     pub fn check_kernel_updates(&self) -> CommandResult {
         match scripts::check_updates_script(self.backend) {
-            Some(script) => self.root.run_pkg(&script),
+            Some(script) => {
+                let script = script.replace("dnf ", &format!("{} ", fedora_dnf_binary()));
+                self.root.run_pkg(&script)
+            }
             None => CommandResult::new(
                 1,
                 tr("Checking for updates is not supported on this distribution."),
@@ -991,10 +1203,13 @@ impl System {
         }
     }
 
-    /// Fedora e Debian só baixam para o cache; no Arch o efeito é o de instalar.
+    /// Fedora e Debian baixam os pacotes para o cache sem instalá-los.
     pub fn download_kernel_updates(&self) -> CommandResult {
         match scripts::download_updates_script(self.backend) {
-            Some(script) => self.root.run_pkg(&script),
+            Some(script) => {
+                let script = script.replace("dnf ", &format!("{} ", fedora_dnf_binary()));
+                self.root.run_pkg(&script)
+            }
             None => CommandResult::new(
                 1,
                 tr("Downloading updates is not supported on this distribution."),
@@ -1004,16 +1219,26 @@ impl System {
 
     // ---------------------------------------------------------- instalar
 
+    /// Motivo para recusar kernels x86-64-v3 nesta máquina, se houver.
+    pub fn x86_64_v3_block_reason() -> Option<String> {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        (!logic::supports_x86_64_v3(&cpuinfo)).then(|| {
+            tr("This kernel requires an x86-64-v3 CPU, and support could not be confirmed on this computer. Nothing was changed.")
+        })
+    }
+
     pub fn install_kernel_package(&self, package: &str) -> CommandResult {
+        if logic::package_requires_x86_64_v3(package) {
+            if let Some(reason) = Self::x86_64_v3_block_reason() {
+                return CommandResult::new(1, reason);
+            }
+        }
         let quoted = logic::shell_quote(package);
         match self.backend {
-            Backend::Fedora => self.root.run_pkg(&format!("dnf install -y {quoted}")),
-            Backend::Debian => self.root.run_pkg(&format!("apt-get install -y {quoted}")),
-            // -Syu e não -S: instalar um kernel específico sem sincronizar o resto do
-            // sistema é partial update.
-            Backend::Arch => self
+            Backend::Fedora => self
                 .root
-                .run_pkg(&format!("pacman -Syu --noconfirm {quoted}")),
+                .run_pkg(&format!("{} install -y {quoted}", fedora_dnf_binary())),
+            Backend::Debian => self.root.run_pkg(&format!("apt-get install -y {quoted}")),
             _ => CommandResult::new(
                 1,
                 tr("Installing kernel packages is not supported on this distribution."),
@@ -1027,34 +1252,48 @@ impl System {
         // O kernel do backports é do próprio Debian, assinado para o Secure Boot: sem o aviso de "não assinado".
         if let (Backend::Debian, ExtraId::DebianBackports) = (self.backend, id) {
             return trf(
-                "It will enable the official Debian backports repository (%s-backports, from deb.debian.org) if it is not enabled yet, and install the newer kernel (linux-image-amd64 and its headers) from it. Backports are official Debian packages, signed with the Debian archive key, and installed backports keep receiving updates from it. If any step fails, what this enabled is undone. The current kernel is not removed.",
+                "It will enable the official Debian backports repository (%s-backports, from deb.debian.org) if it is not enabled yet, and install the newer kernel (linux-image-amd64 and its headers) from it. Backports are official Debian packages, signed with the Debian archive key, and installed backports keep receiving updates from it. If a step fails, the source file created by this operation is removed where possible; partial APT/dpkg effects may remain and should be checked before retrying. The current kernel is not removed.",
                 &[&self.distro.codename.trim()],
             );
         }
         let what = match (self.backend, id) {
             (Backend::Fedora, ExtraId::CachyOs) => tr("It will enable the third-party COPR repository bieszczaders/kernel-cachyos (not maintained by Fedora) and install kernel-cachyos from it."),
             (Backend::Fedora, ExtraId::VanillaStable) => tr("It will enable the official Fedora Project COPR @kernel-vanilla/stable (upstream kernels built like Fedora's, without changes) and upgrade the kernel packages from it. The Fedora kernel you have now is not removed."),
-            (Backend::Arch, ExtraId::Zen) => tr("It will install linux-zen and linux-zen-headers from the official Arch repository."),
-            (Backend::Debian, ExtraId::XanMod) => tr("It will download the signing key from dl.xanmod.org, check its fingerprint, add the official XanMod repository for your distribution's codename and install linux-xanmod-x64v3 from it. If any step fails, the repository is undone. The current kernel is not removed."),
-            (Backend::Debian, ExtraId::Liquorix) => tr("It will download the signing key from liquorix.net, check its fingerprint, trust only that one key, add the Liquorix repository for your distribution's codename and install linux-image-liquorix-amd64 and its headers from it. If any step fails, the repository is undone. The current kernel is not removed."),
+            (Backend::Debian, ExtraId::XanMod) => tr("It will download the signing key from dl.xanmod.org, check its fingerprint, add the official XanMod repository for your distribution's codename and install linux-xanmod-x64v3 from it. If a step fails, the repository/key files are restored where possible; partial APT/dpkg effects may remain and should be checked before retrying. The current kernel is not removed."),
+            (Backend::Debian, ExtraId::Liquorix) => tr("It will download the signing key from liquorix.net, check its fingerprint, trust only that one key, add the Liquorix repository for your distribution's codename and install linux-image-liquorix-amd64 and its headers from it. If a step fails, the repository/key files are restored where possible; partial APT/dpkg effects may remain and should be checked before retrying. The current kernel is not removed."),
             _ => return tr("Installing is not supported on this distribution."),
         };
         format!("{what}\n\n{}", logic::secure_boot_note(secure_boot_state()))
     }
 
+    fn fedora_copr_guard() -> String {
+        let message = logic::shell_quote(&tr(
+            "The DNF COPR plugin is unavailable. On Fedora 41+, install it with: sudo dnf install dnf5-plugins.",
+        ));
+        let dnf = fedora_dnf_binary();
+        format!("{dnf} copr --help >/dev/null 2>&1 || {{ echo {message} >&2; exit 1; }}; ")
+    }
+
     pub fn install_extra_kernel(&self, id: ExtraId) -> CommandResult {
+        if matches!(id, ExtraId::CachyOs | ExtraId::XanMod) {
+            if let Some(reason) = Self::x86_64_v3_block_reason() {
+                return CommandResult::new(1, reason);
+            }
+        }
         match (self.backend, id) {
-            (Backend::Fedora, ExtraId::CachyOs) => self.root.run_pkg(
-                "dnf copr enable -y bieszczaders/kernel-cachyos && dnf install -y kernel-cachyos",
-            ),
+            (Backend::Fedora, ExtraId::CachyOs) => self.root.run_pkg(&format!(
+                "{}{} copr enable -y bieszczaders/kernel-cachyos && {} install -y kernel-cachyos",
+                Self::fedora_copr_guard(),
+                fedora_dnf_binary(),
+                fedora_dnf_binary()
+            )),
             // Comando da página oficial do Fedora Project para o COPR @kernel-vanilla: habilita o COPR
             // e ATUALIZA os pacotes de kernel a partir dele (não é um `dnf install` de pacote novo).
-            (Backend::Fedora, ExtraId::VanillaStable) => {
-                self.root.run_pkg(logic::VANILLA_STABLE_COMMAND)
-            }
-            (Backend::Arch, ExtraId::Zen) => self
-                .root
-                .run_pkg("pacman -Syu --noconfirm linux-zen linux-zen-headers"),
+            (Backend::Fedora, ExtraId::VanillaStable) => self.root.run_pkg(&format!(
+                "{}{}",
+                Self::fedora_copr_guard(),
+                logic::VANILLA_STABLE_COMMAND.replace("dnf ", &format!("{} ", fedora_dnf_binary()))
+            )),
             (Backend::Debian, ExtraId::DebianBackports) => {
                 match scripts::debian_backports_script(self.distro.codename.trim(), "/etc/apt", scripts::DEBIAN_KEYRING) {
                     Ok(script) => self.root.run_pkg(&script),
@@ -1063,7 +1302,7 @@ impl System {
             }
             (Backend::Debian, ExtraId::XanMod) => {
                 let codename = self.distro.codename.trim();
-                match scripts::xanmod_install_script(codename, &self.distro.pretty, scripts::XANMOD_KEYRING_DIR, scripts::XANMOD_LIST_PATH) {
+                match scripts::xanmod_install_script(codename, &self.distro.pretty, scripts::APT_KEYRINGS_DIR, scripts::XANMOD_LIST_PATH) {
                     Ok(script) => self.root.run_pkg(&script),
                     Err(_) => CommandResult::new(
                         1,
@@ -1073,7 +1312,7 @@ impl System {
             }
             (Backend::Debian, ExtraId::Liquorix) => {
                 let codename = self.distro.codename.trim();
-                match scripts::liquorix_install_script(codename, &self.distro.pretty, scripts::XANMOD_KEYRING_DIR, scripts::LIQUORIX_LIST_PATH) {
+                match scripts::liquorix_install_script(codename, &self.distro.id, &self.distro.pretty, scripts::APT_KEYRINGS_DIR, scripts::LIQUORIX_LIST_PATH) {
                     Ok(script) => self.root.run_pkg(&script),
                     Err(_) => CommandResult::new(
                         1,
@@ -1099,6 +1338,13 @@ pub fn secure_boot_state() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefere_dnf_e_aceita_dnf5_sem_alias() {
+        assert_eq!(fedora_dnf_binary_from(true, true), "dnf");
+        assert_eq!(fedora_dnf_binary_from(false, true), "dnf5");
+        assert_eq!(fedora_dnf_binary_from(false, false), "dnf");
+    }
 
     /// Sessão de teste: um `bash` comum no lugar do `pkexec bash`. Exercita o
     /// protocolo inteiro (marcador, timeout, stderr junto) sem tocar no sistema.
@@ -1153,6 +1399,77 @@ mod tests {
         assert!(r.output.contains("timed out"));
         let r = s.run_quick("echo vivo");
         assert_eq!(r.output, "vivo");
+        s.shutdown();
+    }
+
+    #[test]
+    fn timeout_de_transacao_bloqueia_novas_acoes_na_sessao() {
+        let s = session();
+        let r = s.run_inner("sleep 30", 1, 1, true);
+        assert_eq!(r.status, 124);
+        assert!(r.output.contains("privileged session closed"));
+        let next = s.run_quick("echo nao-executar");
+        assert_eq!(next.status, 125);
+        assert!(next
+            .output
+            .contains("Further privileged actions are blocked"));
+        s.shutdown();
+    }
+
+    #[test]
+    fn eof_durante_transacao_bloqueia_novas_acoes_privilegiadas() {
+        let s = session();
+        let transaction_session = s.clone();
+        let transaction =
+            thread::spawn(move || transaction_session.run_inner("sleep 30", 30, 1, true));
+        let started = Instant::now();
+        while s.pid.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            s.pid.load(Ordering::SeqCst),
+            0,
+            "a sessão privilegiada de teste não iniciou"
+        );
+        // Simula o encerramento da sessão/root enquanto o gerenciador trabalha.
+        // O leitor deve receber EOF, marcar o estado como desconhecido e bloquear
+        // qualquer ação privilegiada subsequente.
+        s.shutdown();
+        let result = transaction.join().unwrap();
+        assert!(!result.success());
+        assert!(result.output.contains("state is unknown"));
+        let next = s.run_quick("echo nao-executar");
+        assert_eq!(next.status, 125);
+        assert!(next
+            .output
+            .contains("Further privileged actions are blocked"));
+        s.shutdown();
+    }
+
+    #[test]
+    fn caller_queued_apos_timeout_de_transacao_tambem_fica_bloqueado() {
+        let s = session();
+        let transaction_session = s.clone();
+        let transaction =
+            thread::spawn(move || transaction_session.run_inner("sleep 30", 1, 1, true));
+        let started = Instant::now();
+        while s.pid.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            s.pid.load(Ordering::SeqCst),
+            0,
+            "a sessão privilegiada de teste não iniciou"
+        );
+        let queued_session = s.clone();
+        let queued = thread::spawn(move || queued_session.run_quick("echo nao-executar"));
+        let timed_out = transaction.join().unwrap();
+        let blocked = queued.join().unwrap();
+        assert_eq!(timed_out.status, 124);
+        assert_eq!(blocked.status, 125);
+        assert!(blocked
+            .output
+            .contains("Further privileged actions are blocked"));
         s.shutdown();
     }
 
@@ -1248,6 +1565,30 @@ mod tests {
             result.output.contains("AVISO"),
             "para o usuário a saída junta continua valendo"
         );
+    }
+
+    #[test]
+    fn marcador_embutido_na_linha_nao_e_aceito_como_fim_de_comando() {
+        let marker = "__FRANK_END_test__";
+        let (tx, rx) = mpsc::channel();
+        tx.send(Some(format!("prefixo{marker}:0"))).unwrap();
+        tx.send(Some(format!("{marker}:7"))).unwrap();
+        drop(tx);
+        let (output, status, why) =
+            read_until(&rx, marker, Instant::now() + Duration::from_secs(1));
+        assert_eq!(status, Some(7));
+        assert_eq!(why, "");
+        assert_eq!(output, [format!("prefixo{marker}:0")]);
+    }
+
+    #[test]
+    fn saida_privilegiada_maior_que_o_limite_e_truncada_sem_travar() {
+        let s = session();
+        let r = s.run_quick("head -c 2300000 /dev/zero | tr '\\0' x | fold -w 100");
+        assert!(r.success());
+        assert!(r.output.contains("[output truncated after 2 MiB]"));
+        assert!(r.output.len() <= 2 * 1024 * 1024 + 128);
+        s.shutdown();
     }
 
     #[test]

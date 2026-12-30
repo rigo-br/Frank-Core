@@ -2,3 +2,6 @@
 /dist/
 /packaging/dist/
 /packaging/.rpmbuild/
+/packaging/.deb-build/
+/packaging/.rpmbuild.*/
+/packaging/.deb-build.*/

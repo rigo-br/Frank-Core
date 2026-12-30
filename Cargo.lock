@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "frank-core"
-version = "27.1.6"
+version = "27.3.8"
 dependencies = [
  "gtk4",
  "libadwaita",

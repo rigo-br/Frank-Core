@@ -38,7 +38,7 @@ def rust_escape(s: str) -> str:
 
 def used_msgids():
     ids = {}
-    for f in sorted((ROOT / "src").glob("*.rs")):
+    for f in sorted((ROOT / "src").rglob("*.rs")):
         if f.name == "i18n_pt.rs":
             continue
         text = f.read_text(encoding="utf-8")

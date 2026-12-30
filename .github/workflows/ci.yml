@@ -1,0 +1,190 @@
+name: Linux CI
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+      options: --user root
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debian 13 (Trixie)
+            image: debian:trixie
+            packages: >-
+              build-essential pkg-config libgtk-4-dev libadwaita-1-dev
+              libglib2.0-dev libcairo2-dev libpango1.0-dev libgraphene-1.0-dev
+              libgdk-pixbuf-2.0-dev desktop-file-utils appstream dpkg-dev binutils
+          - name: Debian testing (Forky)
+            image: debian:testing
+            packages: >-
+              build-essential pkg-config libgtk-4-dev libadwaita-1-dev
+              libglib2.0-dev libcairo2-dev libpango1.0-dev libgraphene-1.0-dev
+              libgdk-pixbuf-2.0-dev desktop-file-utils appstream
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+            packages: >-
+              build-essential pkg-config libgtk-4-dev libadwaita-1-dev
+              libglib2.0-dev libcairo2-dev libpango1.0-dev libgraphene-1.0-dev
+              libgdk-pixbuf-2.0-dev desktop-file-utils appstream
+          - name: Ubuntu 26.04
+            image: ubuntu:26.04
+            packages: >-
+              build-essential pkg-config libgtk-4-dev libadwaita-1-dev
+              libglib2.0-dev libcairo2-dev libpango1.0-dev libgraphene-1.0-dev
+              libgdk-pixbuf-2.0-dev desktop-file-utils appstream
+          - name: Fedora 45 (rpm-build auto-install)
+            image: fedora:45
+            packages: >-
+              cargo rust gcc pkgconf-pkg-config gtk4-devel libadwaita-devel glib2-devel
+              cairo-devel pango-devel graphene-devel gdk-pixbuf2-devel
+              desktop-file-utils appstream
+          - name: Fedora latest
+            image: fedora:latest
+            packages: >-
+              rpm-build cargo rust gcc pkgconf-pkg-config gtk4-devel libadwaita-devel glib2-devel
+              cairo-devel pango-devel graphene-devel gdk-pixbuf2-devel
+              desktop-file-utils appstream
+
+    steps:
+      - name: Install native dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          case "${ID:-}" in
+            debian|ubuntu)
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${{ matrix.packages }} ca-certificates curl git
+              ;;
+            fedora)
+              if command -v dnf5 >/dev/null 2>&1; then
+                DNF_CMD=dnf5
+              else
+                DNF_CMD=dnf
+              fi
+              "$DNF_CMD" install -y ${{ matrix.packages }} ca-certificates curl git
+              ;;
+            *)
+              echo "Unsupported CI image: ${ID:-unknown}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust (MSRV 1.83+)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Verify toolchain and formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo fmt --all -- --check
+          cargo metadata --locked --no-deps --format-version 1 >/dev/null
+
+      - name: Check and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --all-targets --locked
+          cargo test --all-targets --locked
+          cargo build --release --locked
+
+      - name: Validate desktop and AppStream metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          desktop-file-validate data/io.github.rigobr.FrankCore.desktop
+          appstreamcli validate data/io.github.rigobr.FrankCore.metainfo.xml
+
+      - name: Validate packaging scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n run.sh frank-appimage.sh packaging/build-deb.sh packaging/build-rpm.sh
+          # Build scripts are intentionally launched with `bash` from an existing terminal.
+          # Keep them non-executable so file managers cannot spawn a second terminal.
+          test ! -x run.sh
+          test ! -x frank-appimage.sh
+          test ! -x packaging/build-deb.sh
+          test ! -x packaging/build-rpm.sh
+          # DNF5 wins when both commands are available; dnf remains the fallback.
+          test_dnf_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dnf_dir"' EXIT
+          printf '#!/bin/sh\nexit 0\n' > "$test_dnf_dir/dnf"
+          printf '#!/bin/sh\nexit 0\n' > "$test_dnf_dir/dnf5"
+          chmod +x "$test_dnf_dir/dnf" "$test_dnf_dir/dnf5"
+          source packaging/shell-common.sh
+          saved_path="$PATH"
+          PATH="$test_dnf_dir:$saved_path"
+          test "$(frank_detect_dnf)" = dnf5
+          PATH="$saved_path"
+          rm -f "$test_dnf_dir/dnf5"
+          hash -r
+          PATH="$test_dnf_dir"
+          test "$(frank_detect_dnf)" = dnf
+          PATH="$saved_path"
+          rm -rf "$test_dnf_dir"
+          trap - EXIT
+
+      - name: Build DEB on Debian 13 compatibility baseline
+        if: matrix.name == 'Debian 13 (Trixie)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" bash ./packaging/build-deb.sh --no-build
+          dpkg-deb --info packaging/dist/frank-core_*.deb
+
+      - name: Build Fedora RPM and SRPM (exercise missing rpm-build recovery)
+        if: matrix.name == 'Fedora 45 (rpm-build auto-install)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v rpmbuild >/dev/null 2>&1; then
+            echo "CI setup must leave rpm-build absent to test the builder recovery path." >&2
+            exit 1
+          fi
+          bash ./packaging/build-rpm.sh --yes
+          test -n "$(find packaging/dist -maxdepth 1 -name '*.rpm' -print -quit)"
+
+  msrv:
+    name: Rust 1.83 compatibility
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libgraphene-1.0-dev \
+            libgdk-pixbuf-2.0-dev ca-certificates
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust 1.83
+        uses: dtolnay/rust-toolchain@1.83.0
+        with:
+          components: rustfmt
+      - name: Check MSRV, formatting and tests
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo fmt --all -- --check
+          cargo check --all-targets --locked
+          cargo test --all-targets --locked
+          cargo build --release --locked

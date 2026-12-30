@@ -1,5 +1,6 @@
 //! Frank Core — gerenciamento de kernels (módulo do ecossistema Frank).
 
+mod desktop;
 mod distro;
 mod i18n;
 mod i18n_pt;
@@ -7,26 +8,28 @@ mod logic;
 mod scripts;
 mod sources;
 mod system;
+mod ui;
 
 use adw::prelude::*;
 use adw::{
     ActionRow, AlertDialog, Application, ApplicationWindow, HeaderBar, PreferencesGroup,
     ResponseAppearance, StatusPage, ViewStack,
 };
-use distro::Backend;
 use gtk::glib;
 use gtk::{
     Align, Box, Button, Label, ListBox, Orientation, ScrolledWindow, SelectionMode, TextView,
     WrapMode,
 };
 use i18n::{tr, trf};
-use logic::{Capabilities, CommandResult, DefaultRead, ExtraKernel, KernelEntry};
-use std::cell::RefCell;
+use logic::{Capabilities, CommandResult, DefaultRead, KernelEntry};
+use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 use system::System;
+use ui::diagnostics::{diagnostic_text, failure_text, CopyDetails, Fail};
 
 const APP_ID: &str = "io.github.rigobr.FrankCore";
 
@@ -53,8 +56,7 @@ impl AppState {
 
     /// A MESMA regra pinta o selo "Padrão" e habilita o botão "Definir como padrão".
     ///
-    /// Não depende de `caps.default_kernel`: no Arch o app não DEFINE o padrão, mas LÊ do
-    /// bootloader, e o selo tem que aparecer mesmo assim.
+    /// Compara a versão protegida identificada com a entrada exibida.
     fn is_default(&self, entry: &KernelEntry) -> bool {
         match self.default_version() {
             Some(default) => {
@@ -69,7 +71,6 @@ struct KernelsView {
     list: ListBox,
     set_default: Button,
     remove: Button,
-    force_remove: Button,
     hint: Label,
     feedback: Label,
     copy: CopyDetails,
@@ -84,6 +85,8 @@ struct Ctx {
     state: Rc<RefCell<AppState>>,
     overview: Box,
     kview: Rc<KernelsView>,
+    /// Geração do último refresh; callbacks antigos não podem sobrescrever o estado novo.
+    reload_generation: Rc<Cell<u64>>,
 }
 
 fn main() {
@@ -128,7 +131,6 @@ fn build_ui(app: &Application) {
         list: ListBox::new(),
         set_default: Button::with_label(&tr("Set as default")),
         remove: Button::with_label(&tr("Remove selected")),
-        force_remove: Button::with_label(&tr("Remove anyway")),
         hint: Label::new(None),
         feedback: Label::new(None),
         copy: CopyDetails::new(),
@@ -141,6 +143,7 @@ fn build_ui(app: &Application) {
         state: Rc::new(RefCell::new(AppState::default())),
         overview,
         kview,
+        reload_generation: Rc::new(Cell::new(0)),
     };
 
     // Distro sem suporte (imutável ou desconhecida): sem abas de ação, só Fontes e Sobre, e a
@@ -178,20 +181,20 @@ fn build_ui(app: &Application) {
             "drive-harddisk-symbolic",
         );
         stack.add_titled_with_icon(
-            &updates_page(&ctx),
+            &ui::updates::updates_page(&ctx),
             Some("updates"),
             &tr("Updates"),
             "software-update-available-symbolic",
         );
         stack.add_titled_with_icon(
-            &install_page(&ctx),
+            &ui::install::install_page(&ctx),
             Some("install"),
             &tr("Install a kernel"),
             "list-add-symbolic",
         );
     }
     stack.add_titled_with_icon(
-        &sources_page(&ctx),
+        &ui::sources::sources_page(&ctx),
         Some("sources"),
         &tr("Sources"),
         "network-server-symbolic",
@@ -330,15 +333,19 @@ where
         let _ = sender.send(result);
     });
     let callback = RefCell::new(Some(callback));
-    glib::source::idle_add_local(move || match receiver.try_recv() {
-        Ok(result) => {
-            if let Some(callback) = callback.borrow_mut().take() {
-                callback(result);
+    // Polling em idle pode ocupar a main loop enquanto uma operação longa roda.
+    // Uma verificação curta e temporizada mantém a UI responsiva sem busy-loop.
+    glib::source::timeout_add_local(Duration::from_millis(50), move || {
+        match receiver.try_recv() {
+            Ok(result) => {
+                if let Some(callback) = callback.borrow_mut().take() {
+                    callback(result);
+                }
+                glib::ControlFlow::Break
             }
-            glib::ControlFlow::Break
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
         }
-        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
     });
 }
 
@@ -381,141 +388,14 @@ fn inform(ctx: &Ctx, heading: &str, body: &str) {
     dialog.choose(Some(&ctx.window), None::<&gtk::gio::Cancellable>, |_| {});
 }
 
-/// Botão opcional "Copiar detalhes do erro", reutilizado em todas as telas. Fica escondido até
-/// haver uma falha com detalhes; ao clicar, copia o diagnóstico para a área de transferência e
-/// mostra "Detalhes copiados" por alguns segundos. Nada é gravado em disco.
-#[derive(Clone)]
-struct CopyDetails {
-    root: Box,
-    text: Rc<RefCell<String>>,
-    note: Label,
-}
-
-impl CopyDetails {
-    fn new() -> Self {
-        let root = Box::new(Orientation::Horizontal, 12);
-        root.set_visible(false);
-        root.set_halign(Align::Start);
-        let button = Button::with_label(&tr("Copy error details"));
-        button.set_tooltip_text(Some(&tr(
-            "Copies the technical details of this error, to send in a report. Nothing is saved.",
-        )));
-        let note = Label::new(None);
-        note.add_css_class("dim-label");
-        note.set_visible(false);
-        root.append(&button);
-        root.append(&note);
-        let text = Rc::new(RefCell::new(String::new()));
-        button.connect_clicked(glib::clone!(
-            #[strong]
-            text,
-            #[strong]
-            note,
-            move |button| {
-                button.clipboard().set_text(&text.borrow());
-                note.set_label(&tr("Details copied"));
-                note.set_visible(true);
-                glib::timeout_add_seconds_local_once(
-                    3,
-                    glib::clone!(
-                        #[weak]
-                        note,
-                        move || note.set_visible(false)
-                    ),
-                );
-            }
-        ));
-        Self { root, text, note }
-    }
-
-    fn widget(&self) -> &Box {
-        &self.root
-    }
-
-    fn show(&self, diagnostic: String) {
-        *self.text.borrow_mut() = diagnostic;
-        self.note.set_visible(false);
-        self.root.set_visible(true);
-    }
-
-    fn hide(&self) {
-        self.text.borrow_mut().clear();
-        self.note.set_visible(false);
-        self.root.set_visible(false);
-    }
-}
-
-/// Diagnóstico de uma operação que falhou. `result` é o que o comando devolveu (ou o texto do
-/// pânico); `message` é o que a tela mostrou. Credenciais e a pasta pessoal são retiradas.
-fn diagnostic_text(
-    ctx: &Ctx,
-    operation: &str,
-    result: Option<&Result<CommandResult, String>>,
-    message: &str,
-) -> String {
-    let (status, output) = match result {
-        Some(Ok(r)) => (Some(r.status), r.output.as_str()),
-        Some(Err(panic)) => (None, panic.as_str()),
-        None => (None, ""),
-    };
-    let home = std::env::var("HOME").ok();
-    let system = format!("{} [{}]", ctx.sys.distro.pretty, ctx.sys.distro.id);
-    logic::build_diagnostic(&logic::Diagnostic {
-        operation,
-        app_version: env!("CARGO_PKG_VERSION"),
-        system: &system,
-        backend: &format!("{:?}", ctx.sys.backend),
-        status,
-        message,
-        output,
-        home: home.as_deref(),
-    })
-}
-
-/// Texto de saída de uma operação: a saída do comando, ou a mensagem do pânico.
-fn output_text(result: &Result<CommandResult, String>) -> String {
-    match result {
-        Ok(r) => r.output.clone(),
-        Err(e) => e.clone(),
-    }
-}
-
-/// Qual ação falhou: cada uma tem DOIS msgids, um para a exceção e outro para
-/// código+saída (a ordem das palavras muda de idioma para idioma).
-#[derive(Clone, Copy)]
-enum Fail {
-    SetDefault,
-    Remove,
-    CheckUpdates,
-    InstallPackage,
-    InstallExtra,
-}
-
-fn failure_text(kind: Fail, result: &Result<CommandResult, String>) -> String {
-    match result {
-        Err(e) => match kind {
-            Fail::SetDefault => trf("Failed to set the default kernel: %s", &[e]),
-            Fail::Remove => trf("Failed to remove the kernel: %s", &[e]),
-            Fail::CheckUpdates => trf("Failed to query for updates: %s", &[e]),
-            Fail::InstallPackage => trf("Failed to install the package: %s", &[e]),
-            Fail::InstallExtra => trf("Failed to install the extra kernel: %s", &[e]),
-        },
-        Ok(r) => {
-            let template = match kind {
-                Fail::SetDefault => tr("Could not set the default kernel (code %d)%s"),
-                Fail::Remove => tr("Could not remove the kernel (code %d)%s"),
-                Fail::CheckUpdates => tr("Could not query for updates (code %d)%s"),
-                Fail::InstallPackage => tr("Could not install the package (code %d)%s"),
-                Fail::InstallExtra => tr("Could not install the extra kernel (code %d)%s"),
-            };
-            logic::format_failure(&template, r)
-        }
-    }
-}
-
 // ------------------------------------------------------------------ carregar / renderizar
 
 fn reload(ctx: &Ctx) {
+    let generation = ctx.reload_generation.get().wrapping_add(1);
+    ctx.reload_generation.set(generation);
+    ctx.kview
+        .feedback
+        .set_label(&tr("Reading the installed kernels…"));
     clear(&ctx.overview);
     let spinner = gtk::Spinner::builder()
         .spinning(true)
@@ -536,48 +416,47 @@ fn reload(ctx: &Ctx) {
         move || {
             let kernels = sys.installed_kernels();
             let running = system::running_kernel();
-            // No Arch o padrão sai de arquivos (sem senha), então já entra no estado
-            // e a interface sabe qual kernel não pode ser removido.
-            let default = if sys.backend == Backend::Arch {
-                Some(sys.read_default_kernel())
-            } else {
-                None
-            };
             let metas = sys.kernel_metapackages();
-            (kernels, running, default, metas)
+            (kernels, running, metas)
         },
-        move |result| match result {
-            Err(error) => show_refresh_error(&ctx, &error, None),
-            Ok((kernels, running, default, metas)) => {
-                {
-                    let mut state = ctx.state.borrow_mut();
-                    match kernels {
-                        Ok(list) => {
-                            state.kernels = list;
-                            state.load_error = None;
-                        }
-                        Err(error) => {
-                            state.kernels.clear();
-                            state.load_error = Some(error);
-                        }
-                    }
-                    if running.is_empty() {}
-                    state.running = running;
-                    state.metas = metas;
-                    if let Some(DefaultRead::Known(version)) = default {
-                        state.default = Some(version);
-                    }
+        move |result| {
+            if ctx.reload_generation.get() != generation {
+                return;
+            }
+            match result {
+                Err(error) => {
+                    show_refresh_error(&ctx, &error, None);
+                    ctx.kview
+                        .feedback
+                        .set_label(&trf("Error while updating: %s", &[&error]));
                 }
-                render(&ctx);
+                Ok((kernels, running, metas)) => {
+                    {
+                        let mut state = ctx.state.borrow_mut();
+                        match kernels {
+                            Ok(list) => {
+                                state.kernels = list;
+                                state.load_error = None;
+                            }
+                            Err(error) => {
+                                state.kernels.clear();
+                                state.load_error = Some(error);
+                            }
+                        }
+                        state.running = running;
+                        state.metas = metas;
+                    }
+                    if ctx.state.borrow().load_error.is_none() {
+                        ctx.kview.feedback.set_label("");
+                    }
+                    render(&ctx);
+                }
             }
         },
     );
 }
 
 fn show_refresh_error(ctx: &Ctx, message: &str, query: Option<&system::QueryError>) {
-    ctx.kview
-        .feedback
-        .set_label(&trf("Error while updating: %s", &[&message]));
     let content = &ctx.overview;
     clear(content);
     let status = StatusPage::builder()
@@ -623,7 +502,7 @@ fn render(ctx: &Ctx) {
 /// Lê o kernel padrão do bootloader — a ÚNICA consulta que precisa de root, e por
 /// isso só roda quando a pessoa pede (um popup de senha ao abrir o app, sem ninguém
 /// ter clicado em nada, é um mau começo).
-fn read_default(ctx: &Ctx) {
+fn read_default(ctx: &Ctx, button: Button) {
     if !ctx.caps.default_kernel {
         return;
     }
@@ -635,6 +514,7 @@ fn read_default(ctx: &Ctx) {
     run_in_background(
         move || sys.read_default_kernel(),
         move |result| {
+            button.set_sensitive(true);
             match result {
                 Ok(DefaultRead::Known(version)) => {
                     ctx.kview.feedback.set_label("");
@@ -692,15 +572,17 @@ fn fill_overview(ctx: &Ctx) {
             read.connect_clicked(glib::clone!(
                 #[strong]
                 ctx,
-                move |_| read_default(&ctx)
+                move |button| {
+                    button.set_sensitive(false);
+                    read_default(&ctx, button.clone());
+                }
             ));
             default.add_suffix(&read);
         }
         running_group.add(&default);
     } else {
-        // Duas razões caem aqui: a distro não deixa o app escolher o kernel (Arch) e
-        // falta `pkexec`. O título distingue as duas — dizer "definido pelo
-        // bootloader" num Fedora sem polkit afirmaria um fato que ninguém verificou.
+        // Sem `pkexec`, o padrão não pode ser consultado com segurança: dizer
+        // "definido pelo bootloader" afirmaria um fato que ninguém verificou.
         let title = if caps.privileged_reason.is_empty() {
             tr("Default set by the bootloader")
         } else {
@@ -724,7 +606,7 @@ fn fill_overview(ctx: &Ctx) {
     // O texto não pode afirmar um kernel de reserva que não existe: com um kernel só,
     // a máquina não tem para onde voltar, e a proteção de remoção não cria um.
     let fallback = if state.kernels.len() >= logic::MIN_KERNELS_AFTER_REMOVAL {
-        let row = ActionRow::builder().title(tr("Fallback kernel available")).subtitle(tr("Normal removal protects the running/default kernel and keeps a fallback. Forced removal is available after a warning and confirmation.")).build();
+        let row = ActionRow::builder().title(tr("Fallback kernel available")).subtitle(tr("Removal is blocked when the running/default kernel or fallback cannot be verified. No override is provided.")).build();
         row.add_prefix(&status_icon("security-high-symbolic", "success"));
         row
     } else {
@@ -739,14 +621,12 @@ fn fill_overview(ctx: &Ctx) {
     safety.add(&fallback);
     content.append(&safety);
 
-    // O texto diz QUAL é a ação disponível, e ela muda por distro: no Fedora/Debian o
-    // app define o kernel padrão; no Arch o padrão é do bootloader e a única ação que
-    // sobra é REMOVER.
-    let notice = if caps.set_default {
-        trf("Installed kernels detected: %d. The only action available is to explicitly set the default kernel.", &[&state.kernels.len()])
-    } else {
-        trf("Installed kernels detected: %d. The bootloader decides which one boots by default, so the action available here is to remove one of them.", &[&state.kernels.len()])
-    };
+    // O texto diz qual ação está disponível: nas distribuições suportadas o app
+    // pode definir explicitamente o kernel padrão quando tem acesso privilegiado.
+    let notice = trf(
+        "Installed kernels detected: %d. The only action available is to explicitly set the default kernel.",
+        &[&state.kernels.len()],
+    );
     content.append(&dim_label(&notice));
 }
 
@@ -762,13 +642,10 @@ fn kernels_page(ctx: &Ctx) -> ScrolledWindow {
 
     let actions = Box::new(Orientation::Horizontal, 12);
     view.remove.add_css_class("destructive-action");
-    view.force_remove.add_css_class("destructive-action");
     view.set_default.set_sensitive(false);
     view.remove.set_sensitive(false);
-    view.force_remove.set_sensitive(false);
     actions.append(&view.set_default);
     actions.append(&view.remove);
-    actions.append(&view.force_remove);
     content.append(&actions);
 
     view.hint.add_css_class("dim-label");
@@ -807,11 +684,6 @@ fn kernels_page(ctx: &Ctx) -> ScrolledWindow {
         #[strong]
         ctx,
         move |_| on_remove(&ctx)
-    ));
-    view.force_remove.connect_clicked(glib::clone!(
-        #[strong]
-        ctx,
-        move |_| on_force_remove(&ctx)
     ));
     scroll
 }
@@ -884,10 +756,6 @@ fn sync_actions(ctx: &Ctx) {
         }
     }
     view.remove.set_sensitive(allowed);
-    view.force_remove
-        .set_visible(caps.remove && entry.is_some() && !allowed);
-    view.force_remove
-        .set_sensitive(caps.remove && entry.is_some() && !allowed);
     // Botão cinza sem explicação é um beco sem saída: o motivo fica visível.
     view.hint.set_visible(!reason.is_empty());
     view.hint.set_label(&reason);
@@ -901,43 +769,45 @@ fn on_set_default(ctx: &Ctx) {
         "%s will be used on the next boot. The current kernel will not be removed.",
         &[&entry.version],
     );
-    let ctx = ctx.clone();
+    let action_ctx = ctx.clone();
     confirm(
-        &ctx.clone(),
+        ctx,
         &tr("Set the default kernel?"),
         &body,
         &tr("Set as default"),
         false,
         move || {
-            ctx.kview.set_default.set_sensitive(false);
-            ctx.kview.remove.set_sensitive(false);
-            ctx.kview
+            action_ctx.kview.set_default.set_sensitive(false);
+            action_ctx.kview.remove.set_sensitive(false);
+            action_ctx
+                .kview
                 .feedback
                 .set_label(&tr("Authenticating and applying the change…"));
-            ctx.kview.copy.hide();
+            action_ctx.kview.copy.hide();
 
-            let (sys, target) = (ctx.sys.clone(), entry.clone());
+            let (sys, target) = (action_ctx.sys.clone(), entry.clone());
             run_in_background(
                 move || sys.set_default_kernel(&target),
                 move |result| {
                     if matches!(&result, Ok(r) if r.success()) {
-                        ctx.kview
+                        action_ctx
+                            .kview
                             .feedback
                             .set_label(&trf("Default kernel changed to %s.", &[&entry.version]));
                         // A consulta autenticada acabou de acontecer: o valor novo já é conhecido.
-                        ctx.state.borrow_mut().default = Some(Some(entry.version.clone()));
-                        reload(&ctx);
+                        action_ctx.state.borrow_mut().default = Some(Some(entry.version.clone()));
+                        reload(&action_ctx);
                     } else {
                         let message = failure_text(Fail::SetDefault, &result);
-                        ctx.kview.feedback.set_label(&message);
-                        ctx.kview.copy.show(diagnostic_text(
-                            &ctx,
+                        action_ctx.kview.feedback.set_label(&message);
+                        action_ctx.kview.copy.show(diagnostic_text(
+                            &action_ctx,
                             "set default kernel",
                             Some(&result),
                             &message,
                         ));
                         // As regras de segurança continuam valendo: rederiva os botões, não os religa na mão.
-                        sync_actions(&ctx);
+                        sync_actions(&action_ctx);
                     }
                 },
             );
@@ -959,107 +829,41 @@ fn on_remove(ctx: &Ctx) {
         return;
     }
     let body = trf("%s will be permanently removed from the system. This cannot be undone. At least one other kernel will stay installed as a fallback.", &[&entry.version]);
-    let ctx = ctx.clone();
+    let action_ctx = ctx.clone();
     confirm(
-        &ctx.clone(),
+        ctx,
         &tr("Remove this kernel?"),
         &body,
         &tr("Remove"),
         true,
         move || {
-            ctx.kview.set_default.set_sensitive(false);
-            ctx.kview.remove.set_sensitive(false);
-            ctx.kview.feedback.set_label(&tr("Removing kernel…"));
-            ctx.kview.copy.hide();
+            action_ctx.kview.set_default.set_sensitive(false);
+            action_ctx.kview.remove.set_sensitive(false);
+            action_ctx.kview.feedback.set_label(&tr("Removing kernel…"));
+            action_ctx.kview.copy.hide();
 
-            let (sys, target) = (ctx.sys.clone(), entry.clone());
+            let (sys, target) = (action_ctx.sys.clone(), entry.clone());
             run_in_background(
                 move || sys.remove_kernel(&target),
                 move |result| {
                     if matches!(&result, Ok(r) if r.success()) {
-                        ctx.kview
+                        action_ctx
+                            .kview
                             .feedback
                             .set_label(&trf("Kernel %s removed successfully.", &[&entry.version]));
-                        reload(&ctx);
+                        reload(&action_ctx);
                     } else {
                         let message = failure_text(Fail::Remove, &result);
-                        ctx.kview.feedback.set_label(&message);
-                        ctx.kview.copy.show(diagnostic_text(
-                            &ctx,
+                        action_ctx.kview.feedback.set_label(&message);
+                        action_ctx.kview.copy.show(diagnostic_text(
+                            &action_ctx,
                             "remove kernel",
                             Some(&result),
                             &message,
                         ));
-                        // A checagem autoritativa pode falhar depois de a tela ter liberado
-                        // a ação (por exemplo, se o bootloader não puder ser lido naquele
-                        // instante). Nesse caso, oferece a exceção também aqui, mas só para
-                        // recusas de segurança, não para uma falha comum do apt/dnf/pacman.
-                        let safety_blocked = matches!(&result, Ok(r) if r.is_safety_block());
-                        sync_actions(&ctx);
-                        if safety_blocked {
-                            ctx.kview.hint.set_label(&message);
-                            ctx.kview.hint.set_visible(true);
-                            ctx.kview.force_remove.set_visible(true);
-                            ctx.kview.force_remove.set_sensitive(true);
-                        }
-                    }
-                },
-            );
-        },
-    );
-}
-
-fn on_force_remove(ctx: &Ctx) {
-    if !ctx.caps.remove {
-        return;
-    }
-    let Some(entry) = ctx.kview.selected.borrow().clone() else {
-        return;
-    };
-    if !ctx.kview.hint.is_visible() {
-        on_remove(ctx);
-        return;
-    }
-    let reason = ctx.kview.hint.label().to_string();
-    let body = trf(
-        "The normal safety check blocked this removal:\n\n%s\n\nProceeding anyway can leave the machine unable to boot, remove the kernel selected by the bootloader, or stop automatic kernel updates. Only continue if you understand and accept this risk. This cannot be undone.",
-        &[&reason],
-    );
-    let ctx = ctx.clone();
-    confirm(
-        &ctx.clone(),
-        &tr("Proceed with unsafe kernel removal?"),
-        &body,
-        &tr("Proceed anyway"),
-        true,
-        move || {
-            ctx.kview.set_default.set_sensitive(false);
-            ctx.kview.remove.set_sensitive(false);
-            ctx.kview.force_remove.set_sensitive(false);
-            ctx.kview
-                .feedback
-                .set_label(&tr("Removing kernel without the normal safety check…"));
-            ctx.kview.copy.hide();
-
-            let (sys, target) = (ctx.sys.clone(), entry.clone());
-            run_in_background(
-                move || sys.remove_kernel_forced(&target),
-                move |result| {
-                    if matches!(&result, Ok(r) if r.success()) {
-                        ctx.kview
-                            .feedback
-                            .set_label(&trf("Kernel %s removed successfully.", &[&entry.version]));
-                        reload(&ctx);
-                    } else {
-                        let message = failure_text(Fail::Remove, &result);
-                        ctx.kview.feedback.set_label(&message);
-                        ctx.kview.copy.show(diagnostic_text(
-                            &ctx,
-                            "forced remove kernel",
-                            Some(&result),
-                            &message,
-                        ));
-                        sync_actions(&ctx);
+                        // Recalcula a política e reabilita somente as ações permitidas;
+                        // o erro operacional permanece no feedback e no relatório.
+                        sync_actions(&action_ctx);
                     }
                 },
             );
@@ -1069,607 +873,7 @@ fn on_force_remove(ctx: &Ctx) {
 
 // ------------------------------------------------------------------ aba Atualizações
 
-fn updates_page(ctx: &Ctx) -> ScrolledWindow {
-    let installs_too = logic::download_installs_too(ctx.sys.backend);
-    // Sem `pkexec`, as duas ações desta aba vão para a sessão root. Elas são desligadas —
-    // e o motivo fica escrito, em vez de um botão cinza sem explicação.
-    let subtitle = if installs_too {
-        tr("No Arch there is no “download only”: syncing the repositories and installing happen together, because syncing on its own leaves the system in a partial-update state. The button below updates the whole system and may restart the machine.")
-    } else {
-        tr("Searching and downloading use only the repositories already configured. Downloading installs no packages and does not change the default kernel.")
-    };
-    let (scroll, content) = scaffold(&tr("Kernel updates"), &subtitle);
-
-    let controls = Box::new(Orientation::Horizontal, 12);
-    let check = Button::with_label(&tr("Look for updates"));
-    let download = Button::with_label(&if installs_too {
-        tr("Update system")
-    } else {
-        tr("Download updates")
-    });
-    download.set_sensitive(false);
-    check.set_sensitive(ctx.caps.check_updates);
-    controls.append(&check);
-    controls.append(&download);
-    content.append(&controls);
-
-    let feedback = Label::new(Some(&if ctx.caps.privileged_reason.is_empty() {
-        tr("No query has been made yet.")
-    } else {
-        ctx.caps.privileged_reason.clone()
-    }));
-    feedback.set_halign(Align::Start);
-    feedback.set_wrap(true);
-    content.append(&feedback);
-
-    let copy = CopyDetails::new();
-    content.append(copy.widget());
-
-    let (output, output_scroll) = output_view(200);
-    content.append(&output_scroll);
-
-    check.connect_clicked(glib::clone!(
-        #[strong]
-        ctx,
-        #[strong]
-        feedback,
-        #[strong]
-        output,
-        #[strong]
-        download,
-        #[strong]
-        copy,
-        move |_| {
-            feedback.set_label(&tr("Querying repositories…"));
-            download.set_sensitive(false);
-            copy.hide();
-            let sys = ctx.sys.clone();
-            let (ctx, feedback, output, download, copy) = (
-                ctx.clone(),
-                feedback.clone(),
-                output.clone(),
-                download.clone(),
-                copy.clone(),
-            );
-            run_in_background(
-                move || sys.check_kernel_updates(),
-                move |result| {
-                    output.buffer().set_text(&output_text(&result));
-                    let failure = match &result {
-                        Err(_) => Some(failure_text(Fail::CheckUpdates, &result)),
-                        Ok(r) if r.status == 100 => {
-                            feedback.set_label(&tr(
-                                "Updates available. You can download them to the local cache.",
-                            ));
-                            download.set_sensitive(true);
-                            None
-                        }
-                        Ok(r) if r.success() => {
-                            feedback.set_label(&tr("No kernel update available."));
-                            None
-                        }
-                        Ok(_) => Some(tr("Could not query for updates. See the details below.")),
-                    };
-                    if let Some(message) = failure {
-                        feedback.set_label(&message);
-                        copy.show(diagnostic_text(
-                            &ctx,
-                            "check kernel updates",
-                            Some(&result),
-                            &message,
-                        ));
-                    }
-                },
-            );
-        }
-    ));
-
-    download.connect_clicked(glib::clone!(
-        #[strong]
-        ctx,
-        #[strong]
-        feedback,
-        #[strong]
-        output,
-        #[strong]
-        copy,
-        move |_| {
-            feedback.set_label(&if installs_too { tr("Updating the system (sync and install together)…") } else { tr("Downloading kernel updates (this installs nothing)…") });
-            copy.hide();
-            let sys = ctx.sys.clone();
-            let (ctx, feedback, output, copy) = (ctx.clone(), feedback.clone(), output.clone(), copy.clone());
-            run_in_background(move || sys.download_kernel_updates(), move |result| {
-                output.buffer().set_text(&output_text(&result));
-                if matches!(&result, Ok(r) if r.success()) {
-                    feedback.set_label(&if installs_too {
-                        tr("System updated. Check whether there is a new kernel to set as default in the Overview tab.")
-                    } else {
-                        tr("Updates downloaded successfully. This app does not do the installation.")
-                    });
-                } else {
-                    let message = tr("Could not download the updates. See the details below.");
-                    feedback.set_label(&message);
-                    copy.show(diagnostic_text(&ctx, "download kernel updates", Some(&result), &message));
-                }
-            });
-        }
-    ));
-    scroll
-}
-
 // ------------------------------------------------------------------ aba Instalar Kernel
-
-/// Uma linha legível por pacote: a VERSÃO em destaque, o nome do pacote e a arquitetura embaixo,
-/// e o tipo (Vanilla, CachyOS...) como selo. Antes era a string inteira do rpm, igual para todos.
-fn package_row(backend: Backend, package: &str) -> ActionRow {
-    let info = logic::describe_package(backend, package);
-    let (title, subtitle) = if info.version.is_empty() {
-        (info.name.clone(), String::new())
-    } else if info.arch.is_empty() {
-        (info.version.clone(), info.name.clone())
-    } else {
-        (
-            info.version.clone(),
-            format!("{} · {}", info.name, info.arch),
-        )
-    };
-    let row = ActionRow::builder()
-        .title(glib::markup_escape_text(&title))
-        .build();
-    if !subtitle.is_empty() {
-        row.set_subtitle(&glib::markup_escape_text(&subtitle));
-    }
-    // Kernel do próprio repositório da distro fica discreto; modificados (Vanilla, CachyOS, Zen...) chamam atenção.
-    let plain = matches!(
-        info.kind.as_str(),
-        "Fedora" | "Generic" | "Kernel" | "Additional kernel"
-    );
-    row.add_suffix(&badge(
-        &logic::kind_label(&info.kind),
-        if plain { "dim-label" } else { "accent" },
-    ));
-    row
-}
-
-fn install_page(ctx: &Ctx) -> ScrolledWindow {
-    // O texto fala em COPRs só no Fedora: no Ubuntu/Debian e no Arch ele descrevia uma
-    // coisa que a distro não tem.
-    let intro = if ctx.sys.backend == Backend::Fedora {
-        tr("Looks for available kernel packages (Fedora and enabled COPRs) that are not installed yet. Installing does not remove or change the current default kernel.")
-    } else {
-        tr("Looks for available kernel packages in the enabled repositories that are not installed yet. Installing does not remove or change the current default kernel.")
-    };
-    let (scroll, content) = scaffold(&tr("Install a kernel"), &intro);
-
-    let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some(&tr("Filter packages…")));
-    content.append(&search);
-
-    let list = ListBox::new();
-    list.set_selection_mode(SelectionMode::Single);
-    list.add_css_class("boxed-list");
-    let list_scroll = ScrolledWindow::new();
-    // A lista é a protagonista da aba: ocupa todo o espaço livre (com 24 pacotes, 4 linhas
-    // visíveis obrigavam a rolar o tempo todo), e rola por dentro quando passa disso.
-    list_scroll.set_min_content_height(240);
-    list_scroll.set_vexpand(true);
-    list_scroll.set_child(Some(&list));
-    content.set_vexpand(true);
-    content.append(&list_scroll);
-
-    // `all` é o resultado da busca; `shown` é o que está NA TELA agora. A seleção por
-    // índice tem que olhar `shown`: com o filtro ligado, o índice da linha não é o
-    // índice na lista completa, e instalaria outro pacote.
-    let all: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let selected: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-
-    let controls = Box::new(Orientation::Horizontal, 12);
-    let search_button = Button::with_label(&tr("Search available packages"));
-    let install = Button::with_label(&tr("Install selected"));
-    install.add_css_class("suggested-action");
-    install.set_sensitive(false);
-    controls.append(&search_button);
-    controls.append(&install);
-    // Um botão por kernel modificado que esta distro oferece (Debian: XanMod e Liquorix).
-    let extras: Vec<(ExtraKernel, Button)> = ctx
-        .caps
-        .extra_kernels
-        .iter()
-        .map(|e| (e.clone(), Button::with_label(&e.label)))
-        .collect();
-    let extras_box = Box::new(Orientation::Horizontal, 12);
-    for (_, button) in &extras {
-        extras_box.append(button);
-    }
-    content.append(&controls);
-    if !extras.is_empty() {
-        content.append(&extras_box);
-    }
-
-    let feedback = Label::new(Some(&if ctx.caps.privileged_reason.is_empty() {
-        tr("Click \"Search available packages\" to start.")
-    } else {
-        ctx.caps.privileged_reason.clone()
-    }));
-    feedback.set_halign(Align::Start);
-    feedback.set_wrap(true);
-    content.append(&feedback);
-
-    let copy = CopyDetails::new();
-    content.append(copy.widget());
-
-    // A saída do comando só ocupa espaço quando há o que mostrar (antes era uma caixa vazia
-    // enorme embaixo da lista).
-    let (output, output_scroll) = output_view(140);
-    output_scroll.set_vexpand(false);
-    let revealer = gtk::Revealer::builder()
-        .child(&output_scroll)
-        .reveal_child(false)
-        .transition_type(gtk::RevealerTransitionType::SlideDown)
-        .build();
-    content.append(&revealer);
-
-    let can_install = ctx.caps.privileged_reason.is_empty();
-    let backend = ctx.sys.backend;
-    let rebuild = {
-        let (list, all, shown, selected, install) = (
-            list.clone(),
-            all.clone(),
-            shown.clone(),
-            selected.clone(),
-            install.clone(),
-        );
-        Rc::new(move |query: &str| {
-            clear_list(&list);
-            *selected.borrow_mut() = None;
-            install.set_sensitive(false);
-            let query = query.to_lowercase();
-            let mut visible = Vec::new();
-            for package in all.borrow().iter() {
-                if !query.is_empty() && !package.to_lowercase().contains(&query) {
-                    continue;
-                }
-                list.append(&package_row(backend, package));
-                visible.push(package.clone());
-            }
-            *shown.borrow_mut() = visible;
-        })
-    };
-
-    search_button.connect_clicked(glib::clone!(
-        #[strong]
-        ctx,
-        #[strong]
-        feedback,
-        #[strong]
-        all,
-        #[strong]
-        search,
-        #[strong]
-        rebuild,
-        #[strong]
-        copy,
-        move |button| {
-            feedback.set_label(&tr("Querying available packages…"));
-            button.set_sensitive(false);
-            copy.hide();
-            let sys = ctx.sys.clone();
-            let (ctx, feedback, all, search, rebuild, button, copy) = (ctx.clone(), feedback.clone(), all.clone(), search.clone(), rebuild.clone(), button.clone(), copy.clone());
-            run_in_background(move || sys.available_kernel_packages(), move |result| {
-                button.set_sensitive(true);
-                match result {
-                    Ok(Ok(packages)) => {
-                        let count = packages.len();
-                        *all.borrow_mut() = packages;
-                        rebuild(&search.text());
-                        feedback.set_label(&if count == 0 {
-                            tr("No available kernel package found (beyond the ones already installed).")
-                        } else {
-                            trf("Packages found: %d. Select one in the list.", &[&count])
-                        });
-                    }
-                    Ok(Err(error)) => {
-                        let message = trf("Search error: %s", &[&error]);
-                        feedback.set_label(&message);
-                        let detail: Result<CommandResult, String> = Ok(CommandResult::new(error.status, error.output.clone()));
-                        copy.show(diagnostic_text(&ctx, "search available packages", Some(&detail), &message));
-                    }
-                    Err(panic) => {
-                        let message = trf("Search error: %s", &[&panic]);
-                        feedback.set_label(&message);
-                        copy.show(diagnostic_text(&ctx, "search available packages", Some(&Err(panic)), &message));
-                    }
-                }
-            });
-        }
-    ));
-
-    search.connect_search_changed(glib::clone!(
-        #[strong]
-        rebuild,
-        move |entry| rebuild(&entry.text())
-    ));
-
-    list.connect_row_selected(glib::clone!(
-        #[strong]
-        shown,
-        #[strong]
-        selected,
-        #[strong]
-        install,
-        move |_, row| {
-            let choice = row
-                .and_then(|row| usize::try_from(row.index()).ok())
-                .and_then(|i| shown.borrow().get(i).cloned());
-            install.set_sensitive(choice.is_some() && can_install);
-            *selected.borrow_mut() = choice;
-        }
-    ));
-
-    install.connect_clicked(glib::clone!(
-        #[strong]
-        ctx,
-        #[strong]
-        feedback,
-        #[strong]
-        output,
-        #[strong]
-        revealer,
-        #[strong]
-        copy,
-        #[strong]
-        selected,
-        move |_| {
-            let Some(package) = selected.borrow().clone() else { return };
-            let body = tr("This installs a kernel package straight from your distribution's package manager (the same trusted source as any other package on the system) and may require a reboot to use it.");
-            let (ctx, feedback, output, revealer, copy) = (ctx.clone(), feedback.clone(), output.clone(), revealer.clone(), copy.clone());
-            let parent = ctx.clone();
-            confirm(&parent, &trf("Install %s?", &[&package]), &body, &tr("Install"), false, move || {
-                feedback.set_label(&trf("Installing %s…", &[&package]));
-                copy.hide();
-                let (sys, target) = (ctx.sys.clone(), package.clone());
-                run_in_background(move || sys.install_kernel_package(&target), move |result| {
-                        output.buffer().set_text(&output_text(&result));
-                        revealer.set_reveal_child(true);
-                    if matches!(&result, Ok(r) if r.success()) {
-                        feedback.set_label(&trf("%s installed successfully. Refreshing \"Installed kernels\"…", &[&package]));
-                        reload(&ctx);
-                    } else {
-                        let message = format!("{} {}", failure_text(Fail::InstallPackage, &result), tr("See the details below."));
-                        feedback.set_label(&message);
-                        copy.show(diagnostic_text(&ctx, "install kernel package", Some(&result), &message));
-                    }
-                });
-            });
-        }
-    ));
-
-    for (extra, button) in extras {
-        let (id, label) = (extra.id, extra.label);
-        button.connect_clicked(glib::clone!(
-            #[strong]
-            ctx,
-            #[strong]
-            feedback,
-            #[strong]
-            output,
-            #[strong]
-            revealer,
-            #[strong]
-            copy,
-            move |_| {
-                let (ctx, feedback, output, revealer, copy, label) = (
-                    ctx.clone(),
-                    feedback.clone(),
-                    output.clone(),
-                    revealer.clone(),
-                    copy.clone(),
-                    label.clone(),
-                );
-                let heading = trf("%s?", &[&label]);
-                let description = ctx.sys.install_extra_kernel_description(id);
-                let action = label.clone();
-                let sys = ctx.sys.clone();
-                let parent = ctx.clone();
-                confirm(&parent, &heading, &description, &action, false, move || {
-                    feedback.set_label(&trf("Installing %s…", &[&label]));
-                    copy.hide();
-                    run_in_background(
-                        move || sys.install_extra_kernel(id),
-                        move |result| {
-                            output.buffer().set_text(&output_text(&result));
-                            revealer.set_reveal_child(true);
-                            if matches!(&result, Ok(r) if r.success()) {
-                                feedback.set_label(&tr(
-                                    "Installed successfully. Refreshing \"Installed kernels\"…",
-                                ));
-                                reload(&ctx);
-                            } else {
-                                let message = format!(
-                                    "{} {}",
-                                    failure_text(Fail::InstallExtra, &result),
-                                    tr("See the details below.")
-                                );
-                                feedback.set_label(&message);
-                                copy.show(diagnostic_text(
-                                    &ctx,
-                                    "install extra kernel",
-                                    Some(&result),
-                                    &message,
-                                ));
-                            }
-                        },
-                    );
-                });
-            }
-        ));
-    }
-    scroll
-}
-
-// ------------------------------------------------------------------ aba Fontes
-
-fn sources_subtitle(backend: Backend) -> String {
-    match backend {
-        Backend::Fedora => tr("The normal search uses the repositories configured on the system. The kernels from the alternative sources below do not come from the regular Fedora repositories."),
-        Backend::Debian => tr("The normal search uses the APT sources configured on the system. External repositories (XanMod, Liquorix) are only added after you confirm, in the Install a kernel tab."),
-        Backend::Arch => tr("The normal search uses the pacman repositories enabled on the system. linux-zen comes from the official Arch repository; AUR packages are not repositories and are built locally."),
-        _ => String::new(),
-    }
-}
-
-fn state_badge(state: sources::State) -> Label {
-    match state {
-        sources::State::Active => badge(&tr("Active"), "success"),
-        sources::State::Disabled => badge(&tr("Disabled"), "dim-label"),
-        sources::State::NotDetected => badge(&tr("Not detected"), "dim-label"),
-        sources::State::NotVerified => badge(&tr("Not verified"), "warning"),
-    }
-}
-
-fn trust_badge(trust: sources::Trust) -> Label {
-    match trust {
-        sources::Trust::Official => badge(&tr("Official"), "success"),
-        sources::Trust::Other => badge(&tr("Other source"), "dim-label"),
-        sources::Trust::External => badge(&tr("External"), "warning"),
-    }
-}
-
-/// Título e subtítulo de cada fonte alternativa conhecida.
-fn alt_texts(alt: &sources::Alt) -> (String, String) {
-    use sources::AltId;
-    match alt.id {
-        AltId::CachyOsCopr => (tr("CachyOS kernel (COPR)"), tr("COPR bieszczaders/kernel-cachyos · external source, not maintained by Fedora")),
-        AltId::VanillaCopr => (tr("Upstream kernel (Fedora Project COPR)"), tr("COPR @kernel-vanilla/stable · outside the regular repositories, not signed for Secure Boot")),
-        AltId::XanMod => (tr("XanMod kernel"), tr("deb.xanmod.org · external repository, added only after your confirmation")),
-        AltId::Liquorix => (tr("Liquorix kernel"), tr("liquorix.net · external repository, added only after your confirmation")),
-        AltId::Backports => (
-            tr("Debian backports"),
-            tr("Official Debian repository (deb.debian.org) with newer kernels, signed by Debian. Enabled only after you confirm in the Install a kernel tab."),
-        ),
-        AltId::ArchZen => ("linux-zen".to_owned(), tr("Official Arch repository (extra)")),
-        AltId::Aur => {
-            let base = tr("User repository: packages are built locally. It is not a pacman repository, so only an installed helper can be detected.");
-            let subtitle = if alt.detail.is_empty() { base } else { format!("{base} {}", trf("Helper detected: %s", &[&alt.detail])) };
-            ("AUR".to_owned(), subtitle)
-        }
-    }
-}
-
-fn fill_sources(body: &Box, report: &sources::Report) {
-    clear(body);
-
-    if !report.alts.is_empty() {
-        let group = PreferencesGroup::builder()
-            .title(tr("Alternative kernels"))
-            .build();
-        for alt in &report.alts {
-            let (title, subtitle) = alt_texts(alt);
-            let row = ActionRow::builder()
-                .title(glib::markup_escape_text(&title))
-                .subtitle(glib::markup_escape_text(&subtitle))
-                .build();
-            row.set_subtitle_lines(0);
-            row.add_suffix(&state_badge(alt.state));
-            group.add(&row);
-        }
-        body.append(&group);
-    }
-
-    match &report.repos {
-        None => body.append(&dim_label(&tr(
-            "The repository configuration could not be read on this system.",
-        ))),
-        Some(repos) => {
-            let enabled: Vec<&sources::Repo> = repos.iter().filter(|r| r.enabled).collect();
-            let group = PreferencesGroup::builder()
-                .title(tr("Configured repositories"))
-                .description(trf("%d enabled.", &[&enabled.len()]))
-                .build();
-            for repo in &enabled {
-                let row = ActionRow::builder()
-                    .title(glib::markup_escape_text(&repo.name))
-                    .build();
-                if !repo.location.is_empty() {
-                    row.set_subtitle(&glib::markup_escape_text(&repo.location));
-                }
-                row.add_suffix(&trust_badge(repo.trust));
-                group.add(&row);
-            }
-            body.append(&group);
-            if enabled.is_empty() {
-                body.append(&dim_label(&tr("No enabled repositories found.")));
-            }
-            if !report.complete {
-                body.append(&dim_label(&tr("Some configuration files could not be read, so the sources not found above are shown as Not verified.")));
-            }
-        }
-    }
-}
-
-fn sources_page(ctx: &Ctx) -> ScrolledWindow {
-    let backend = ctx.sys.backend;
-    let debian_proper = ctx.sys.distro.is_debian_stable();
-    if matches!(backend, Backend::Atomic | Backend::Unknown) {
-        // Sem o que listar: a aba diz por quê, em vez de ficar vazia ou inventar fontes.
-        let scroll = ScrolledWindow::new();
-        let status = StatusPage::builder()
-            .icon_name("network-server-symbolic")
-            .title(tr("Unsupported distribution"))
-            .description(format!(
-                "{}\n\n{}",
-                ctx.caps.unsupported_reason,
-                tr("This tab cannot list the kernel sources on this system.")
-            ))
-            .build();
-        scroll.set_child(Some(&status));
-        return scroll;
-    }
-
-    let (scroll, content) = scaffold(&tr("Sources"), &sources_subtitle(backend));
-    let controls = Box::new(Orientation::Horizontal, 12);
-    let check = Button::with_label(&tr("Check sources"));
-    let feedback = Label::new(None);
-    feedback.add_css_class("dim-label");
-    controls.append(&check);
-    controls.append(&feedback);
-    content.append(&controls);
-    let body = Box::new(Orientation::Vertical, 24);
-    content.append(&body);
-
-    // Só lê arquivos de configuração (sem root, sem rede), numa thread: nunca trava a janela.
-    let check_now = {
-        let (check, feedback, body) = (check.clone(), feedback.clone(), body.clone());
-        Rc::new(move || {
-            check.set_sensitive(false);
-            feedback.set_label(&tr("Checking sources…"));
-            let (check, feedback, body) = (check.clone(), feedback.clone(), body.clone());
-            run_in_background(
-                move || system::scan_sources(backend, debian_proper),
-                move |result| {
-                    check.set_sensitive(true);
-                    match result {
-                        Ok(report) => {
-                            fill_sources(&body, &report);
-                            feedback.set_label(&tr("Sources checked."));
-                        }
-                        Err(error) => {
-                            feedback.set_label(&trf("Error while updating: %s", &[&error]))
-                        }
-                    }
-                },
-            );
-        })
-    };
-    check.connect_clicked(glib::clone!(
-        #[strong]
-        check_now,
-        move |_| check_now()
-    ));
-    check_now();
-    scroll
-}
 
 // ------------------------------------------------------------------ aba Sobre
 
@@ -1688,6 +892,10 @@ fn about_page(ctx: &Ctx) -> ScrolledWindow {
     for (title, value) in [
         (tr("Version"), env!("CARGO_PKG_VERSION").to_owned()),
         (tr("System"), ctx.sys.distro.pretty.clone()),
+        (
+            tr("Desktop environment"),
+            tr(desktop::Desktop::detect().label()),
+        ),
         (tr("License"), "GPL-3.0-or-later".to_owned()),
     ] {
         let row = ActionRow::builder()

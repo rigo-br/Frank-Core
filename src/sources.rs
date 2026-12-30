@@ -1,7 +1,7 @@
 //! De onde os kernels podem vir neste sistema: os repositórios configurados e as fontes
 //! alternativas conhecidas (CachyOS, kernel upstream do Fedora Project, XanMod, Liquorix...).
 //!
-//! Só LÊ arquivos de configuração (`/etc/yum.repos.d`, `/etc/apt`, `/etc/pacman.conf`): não precisa
+//! Só LÊ arquivos de configuração (`/etc/yum.repos.d`, `/etc/apt`): não precisa
 //! de root, não usa a rede e não chama o gerenciador de pacotes, então nunca trava. Nada é
 //! habilitado ou desabilitado. Quando um arquivo existe mas não pode ser lido, o estado é
 //! "não verificado", e nunca "ativo" por palpite.
@@ -46,16 +46,12 @@ pub enum AltId {
     Liquorix,
     /// Repositório oficial `<codinome>-backports` do Debian (kernels mais novos, assinados pelo Debian).
     Backports,
-    ArchZen,
-    Aur,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alt {
     pub id: AltId,
     pub state: State,
-    /// Detalhe curto (nome do auxiliar do AUR, por exemplo). Vazio quando não há.
-    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,14 +216,12 @@ fn scan_fedora(fs: &dyn Fs) -> Report {
             state: alt_state(&repos, complete, |r| {
                 contains_any(&key(r), &["kernel-cachyos"])
             }),
-            detail: String::new(),
         },
         Alt {
             id: AltId::VanillaCopr,
             state: alt_state(&repos, complete, |r| {
                 contains_any(&key(r), &["kernel-vanilla"]) && contains_any(&key(r), &["stable"])
             }),
-            detail: String::new(),
         },
     ];
     sort_repos(&mut repos);
@@ -422,7 +416,6 @@ fn scan_debian(fs: &dyn Fs, debian_proper: bool) -> Report {
                 host_matches(&host_of(&r.name), &["debian.org"])
                     && r.location.contains("-backports")
             }),
-            detail: String::new(),
         });
     }
     alts.extend(vec![
@@ -431,14 +424,12 @@ fn scan_debian(fs: &dyn Fs, debian_proper: bool) -> Report {
             state: alt_state(&repos, complete, |r| {
                 host_matches(&host_of(&r.name), &["xanmod.org"])
             }),
-            detail: String::new(),
         },
         Alt {
             id: AltId::Liquorix,
             state: alt_state(&repos, complete, |r| {
                 host_matches(&host_of(&r.name), &["liquorix.net"])
             }),
-            detail: String::new(),
         },
     ]);
     sort_repos(&mut repos);
@@ -449,135 +440,18 @@ fn scan_debian(fs: &dyn Fs, debian_proper: bool) -> Report {
     }
 }
 
-// ------------------------------------------------------------ Arch
-
-const ARCH_OFFICIAL: [&str; 7] = [
-    "core",
-    "extra",
-    "multilib",
-    "core-testing",
-    "extra-testing",
-    "multilib-testing",
-    "testing",
-];
-const AUR_HELPERS: [&str; 5] = ["yay", "paru", "trizen", "pikaur", "aura"];
-
-/// Interpreta o `pacman.conf`: cada seção (exceto `[options]`) é um repositório habilitado.
-pub fn parse_pacman_conf(text: &str) -> Vec<Repo> {
-    let mut repos: Vec<Repo> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(id) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            let id = id.trim();
-            if id.eq_ignore_ascii_case("options") {
-                repos.push(Repo {
-                    name: String::new(),
-                    location: String::new(),
-                    trust: Trust::Other,
-                    enabled: false,
-                });
-                continue;
-            }
-            let trust = if ARCH_OFFICIAL.contains(&id) {
-                Trust::Official
-            } else {
-                Trust::Other
-            };
-            repos.push(Repo {
-                name: id.to_owned(),
-                location: String::new(),
-                trust,
-                enabled: true,
-            });
-            continue;
-        }
-        let (Some(current), Some((key, value))) = (repos.last_mut(), line.split_once('=')) else {
-            continue;
-        };
-        if current.name.is_empty() {
-            continue; // dentro de [options]
-        }
-        if matches!(key.trim(), "Server" | "Include") && current.location.is_empty() {
-            current.location = value.trim().to_owned();
-        }
-    }
-    repos.into_iter().filter(|r| !r.name.is_empty()).collect()
-}
-
-fn scan_arch(fs: &dyn Fs, has_binary: &dyn Fn(&str) -> bool) -> Report {
-    if !fs.is_file("/etc/pacman.conf") {
-        return Report::unavailable();
-    }
-    let Some(text) = fs.read("/etc/pacman.conf") else {
-        // Existe mas não dá para ler: nada é afirmado.
-        return Report {
-            repos: None,
-            complete: false,
-            alts: vec![
-                Alt {
-                    id: AltId::ArchZen,
-                    state: State::NotVerified,
-                    detail: String::new(),
-                },
-                aur_alt(has_binary),
-            ],
-        };
-    };
-    let repos = parse_pacman_conf(&text);
-    // linux-zen vem do repositório oficial [extra]; sem ele não há de onde instalar.
-    let zen = alt_state(&repos, true, |r| r.name == "extra");
-    Report {
-        alts: vec![
-            Alt {
-                id: AltId::ArchZen,
-                state: zen,
-                detail: String::new(),
-            },
-            aur_alt(has_binary),
-        ],
-        repos: Some(repos),
-        complete: true,
-    }
-}
-
-/// O AUR não é um repositório do pacman (pacotes são compilados localmente), então só dá para
-/// saber se existe um auxiliar instalado — e é só isso que é afirmado.
-fn aur_alt(has_binary: &dyn Fn(&str) -> bool) -> Alt {
-    match AUR_HELPERS.iter().find(|h| has_binary(h)) {
-        Some(helper) => Alt {
-            id: AltId::Aur,
-            state: State::Active,
-            detail: (*helper).to_owned(),
-        },
-        None => Alt {
-            id: AltId::Aur,
-            state: State::NotDetected,
-            detail: String::new(),
-        },
-    }
-}
-
 // ------------------------------------------------------------ entrada
 
 #[cfg(test)]
-pub fn scan(backend: Backend, fs: &dyn Fs, has_binary: &dyn Fn(&str) -> bool) -> Report {
-    scan_for(backend, fs, has_binary, false)
+pub fn scan(backend: Backend, fs: &dyn Fs) -> Report {
+    scan_for(backend, fs, false)
 }
 
 /// `debian_proper`: é o Debian estável (e não o Ubuntu ou derivada), então o backports conta como fonte.
-pub fn scan_for(
-    backend: Backend,
-    fs: &dyn Fs,
-    has_binary: &dyn Fn(&str) -> bool,
-    debian_proper: bool,
-) -> Report {
+pub fn scan_for(backend: Backend, fs: &dyn Fs, debian_proper: bool) -> Report {
     match backend {
         Backend::Fedora => scan_fedora(fs),
         Backend::Debian => scan_debian(fs, debian_proper),
-        Backend::Arch => scan_arch(fs, has_binary),
         // Imutável ou desconhecida: a interface explica por que não há o que listar.
         Backend::Atomic | Backend::Unknown => Report::unavailable(),
     }
@@ -587,10 +461,6 @@ pub fn scan_for(
 mod tests {
     use super::*;
     use crate::logic::fake_fs::FakeFs;
-
-    fn no_binaries(_: &str) -> bool {
-        false
-    }
 
     const FEDORA_MAIN: &str = "[fedora]\nname=Fedora $releasever - $basearch\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\nenabled=1\n\n[fedora-debuginfo]\nname=Fedora - Debug\nenabled=0\n\n[updates]\nname=Fedora Updates\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released\n";
     const CACHY_COPR: &str = "[copr:copr.fedorainfracloud.org:bieszczaders:kernel-cachyos]\nname=Copr repo for kernel-cachyos owned by bieszczaders\nbaseurl=https://download.copr.fedorainfracloud.org/results/bieszczaders/kernel-cachyos/fedora-$releasever-$basearch/\nenabled=1\n";
@@ -617,7 +487,7 @@ mod tests {
             .map(|r| !r.enabled)
             .unwrap());
         assert!(repos.iter().all(|r| r.trust == Trust::Official));
-        assert_eq!(repos[0].enabled, true);
+        assert!(repos[0].enabled);
         assert!(repos[0]
             .location
             .starts_with("https://mirrors.fedoraproject.org"));
@@ -632,7 +502,7 @@ mod tests {
                 "/etc/yum.repos.d/rpmfusion.repo",
                 "[rpmfusion-free]\nname=RPM Fusion\nbaseurl=http://rpmfusion/\n",
             );
-        let trusts: Vec<Trust> = scan(Backend::Fedora, &fs, &no_binaries)
+        let trusts: Vec<Trust> = scan(Backend::Fedora, &fs)
             .repos
             .unwrap()
             .iter()
@@ -668,7 +538,7 @@ mod tests {
                 "/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_kernel-vanilla:stable.repo",
                 VANILLA_COPR,
             );
-        let r = scan(Backend::Fedora, &fs, &no_binaries);
+        let r = scan(Backend::Fedora, &fs);
         assert_eq!(state_of(&r, AltId::CachyOsCopr), State::Active);
         assert_eq!(state_of(&r, AltId::VanillaCopr), State::Active);
         assert!(r.complete);
@@ -677,17 +547,14 @@ mod tests {
     #[test]
     fn fedora_sem_copr_nao_detectado_e_copr_desabilitado_aparece_como_tal() {
         let fs = FakeFs::default().with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN);
-        let r = scan(Backend::Fedora, &fs, &no_binaries);
+        let r = scan(Backend::Fedora, &fs);
         assert_eq!(state_of(&r, AltId::CachyOsCopr), State::NotDetected);
         let fs = fs.with(
             "/etc/yum.repos.d/cachy.repo",
             &CACHY_COPR.replace("enabled=1", "enabled=0"),
         );
         assert_eq!(
-            state_of(
-                &scan(Backend::Fedora, &fs, &no_binaries),
-                AltId::CachyOsCopr
-            ),
+            state_of(&scan(Backend::Fedora, &fs), AltId::CachyOsCopr),
             State::Disabled
         );
     }
@@ -697,10 +564,7 @@ mod tests {
         let mainline = VANILLA_COPR.replace("stable", "mainline");
         let fs = FakeFs::default().with("/etc/yum.repos.d/v.repo", &mainline);
         assert_eq!(
-            state_of(
-                &scan(Backend::Fedora, &fs, &no_binaries),
-                AltId::VanillaCopr
-            ),
+            state_of(&scan(Backend::Fedora, &fs), AltId::VanillaCopr),
             State::NotDetected
         );
     }
@@ -710,7 +574,7 @@ mod tests {
         let fs = FakeFs::default()
             .with("/etc/yum.repos.d/fedora.repo", FEDORA_MAIN)
             .with_unreadable("/etc/yum.repos.d/outro.repo");
-        let r = scan(Backend::Fedora, &fs, &no_binaries);
+        let r = scan(Backend::Fedora, &fs);
         assert!(!r.complete);
         assert_eq!(state_of(&r, AltId::CachyOsCopr), State::NotVerified);
         assert_eq!(state_of(&r, AltId::VanillaCopr), State::NotVerified);
@@ -718,10 +582,7 @@ mod tests {
 
     #[test]
     fn fedora_sem_diretorio_de_repositorios_nao_afirma_nada() {
-        assert_eq!(
-            scan(Backend::Fedora, &FakeFs::default(), &no_binaries).repos,
-            None
-        );
+        assert_eq!(scan(Backend::Fedora, &FakeFs::default()).repos, None);
     }
 
     // ---- Debian / Ubuntu
@@ -777,7 +638,7 @@ mod tests {
         let fs = FakeFs::default()
             .with("/etc/apt/sources.list.d/ubuntu.sources", UBUNTU_SOURCES)
             .with("/etc/apt/sources.list.d/xanmod-release.list", "deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org resolute main\n");
-        let r = scan(Backend::Debian, &fs, &no_binaries);
+        let r = scan(Backend::Debian, &fs);
         assert_eq!(state_of(&r, AltId::XanMod), State::Active);
         assert_eq!(state_of(&r, AltId::Liquorix), State::NotDetected);
         assert!(r.complete);
@@ -791,31 +652,25 @@ mod tests {
                 "deb http://deb.debian.org/debian trixie main\n",
             )
             .with_unreadable("/etc/apt/sources.list.d/liquorix.list");
-        let r = scan(Backend::Debian, &fs, &no_binaries);
+        let r = scan(Backend::Debian, &fs);
         assert_eq!(state_of(&r, AltId::Liquorix), State::NotVerified);
     }
 
     #[test]
     fn debian_sem_etc_apt_nao_afirma_nada() {
-        assert_eq!(
-            scan(Backend::Debian, &FakeFs::default(), &no_binaries).repos,
-            None
-        );
+        assert_eq!(scan(Backend::Debian, &FakeFs::default()).repos, None);
     }
 
     #[test]
     fn debian_backports_ativo_e_nao_detectado() {
         let base = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\n";
         let fs = FakeFs::default().with("/etc/apt/sources.list.d/debian.sources", base);
-        let r = scan_for(Backend::Debian, &fs, &no_binaries, true);
+        let r = scan_for(Backend::Debian, &fs, true);
         assert_eq!(state_of(&r, AltId::Backports), State::NotDetected);
         let ativo = format!("{base}\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\n");
         let fs = FakeFs::default().with("/etc/apt/sources.list.d/debian.sources", &ativo);
         assert_eq!(
-            state_of(
-                &scan_for(Backend::Debian, &fs, &no_binaries, true),
-                AltId::Backports
-            ),
+            state_of(&scan_for(Backend::Debian, &fs, true), AltId::Backports),
             State::Active
         );
     }
@@ -825,7 +680,7 @@ mod tests {
         let ativo = "deb http://deb.debian.org/debian trixie-backports main\n";
         let fs = FakeFs::default().with("/etc/apt/sources.list", ativo);
         assert!(
-            scan_for(Backend::Debian, &fs, &no_binaries, false)
+            scan_for(Backend::Debian, &fs, false)
                 .alts
                 .iter()
                 .all(|a| a.id != AltId::Backports),
@@ -837,10 +692,7 @@ mod tests {
             "deb http://debian.org.evil.example/debian trixie-backports main\n",
         );
         assert_eq!(
-            state_of(
-                &scan_for(Backend::Debian, &fs, &no_binaries, true),
-                AltId::Backports
-            ),
+            state_of(&scan_for(Backend::Debian, &fs, true), AltId::Backports),
             State::NotDetected
         );
         // arquivo ilegível: não verificado
@@ -851,54 +703,9 @@ mod tests {
                 "deb http://deb.debian.org/debian trixie main\n",
             );
         assert_eq!(
-            state_of(
-                &scan_for(Backend::Debian, &fs, &no_binaries, true),
-                AltId::Backports
-            ),
+            state_of(&scan_for(Backend::Debian, &fs, true), AltId::Backports),
             State::NotVerified
         );
-    }
-
-    // ---- Arch
-
-    const PACMAN_CONF: &str = "[options]\nHoldPkg = pacman glibc\nServer = http://nao-e-repo.example/\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n\n[chaotic-aur]\nInclude = /etc/pacman.d/chaotic-mirrorlist\n";
-
-    #[test]
-    fn pacman_conf_ignora_options_e_comentarios() {
-        let repos = parse_pacman_conf(PACMAN_CONF);
-        let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["core", "extra", "chaotic-aur"]);
-        assert_eq!(repos[0].trust, Trust::Official);
-        assert_eq!(repos[2].trust, Trust::Other);
-        assert_eq!(repos[0].location, "/etc/pacman.d/mirrorlist");
-    }
-
-    #[test]
-    fn arch_zen_vem_do_extra_e_aur_so_com_auxiliar() {
-        let fs = FakeFs::default().with("/etc/pacman.conf", PACMAN_CONF);
-        let r = scan(Backend::Arch, &fs, &no_binaries);
-        assert_eq!(state_of(&r, AltId::ArchZen), State::Active);
-        assert_eq!(state_of(&r, AltId::Aur), State::NotDetected);
-        let r = scan(Backend::Arch, &fs, &|b| b == "paru");
-        let aur = r.alts.iter().find(|a| a.id == AltId::Aur).unwrap();
-        assert_eq!((aur.state, aur.detail.as_str()), (State::Active, "paru"));
-    }
-
-    #[test]
-    fn arch_sem_extra_zen_nao_detectado() {
-        let fs = FakeFs::default().with("/etc/pacman.conf", "[core]\nInclude = x\n");
-        assert_eq!(
-            state_of(&scan(Backend::Arch, &fs, &no_binaries), AltId::ArchZen),
-            State::NotDetected
-        );
-    }
-
-    #[test]
-    fn arch_pacman_conf_ilegivel_vira_nao_verificado() {
-        let fs = FakeFs::default().with_unreadable("/etc/pacman.conf");
-        let r = scan(Backend::Arch, &fs, &no_binaries);
-        assert_eq!(r.repos, None);
-        assert_eq!(state_of(&r, AltId::ArchZen), State::NotVerified);
     }
 
     // ---- sem suporte
@@ -906,11 +713,7 @@ mod tests {
     #[test]
     fn imutavel_e_desconhecida_nao_listam_nada() {
         for backend in [Backend::Atomic, Backend::Unknown] {
-            let r = scan(
-                backend,
-                &FakeFs::default().with("/etc/pacman.conf", PACMAN_CONF),
-                &no_binaries,
-            );
+            let r = scan(backend, &FakeFs::default());
             assert_eq!(r, Report::unavailable());
         }
     }
@@ -933,7 +736,6 @@ mod tests {
             let _ = parse_repo_file(t);
             let _ = parse_apt_list(t);
             let _ = parse_apt_sources(t);
-            let _ = parse_pacman_conf(t);
             let _ = host_of(t);
         }
     }

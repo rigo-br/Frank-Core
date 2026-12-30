@@ -15,27 +15,24 @@ pub struct Distro {
     /// e LMDE usam codinomes próprios em `VERSION_CODENAME` (ex.: `xia` / `faye`) que
     /// não existem nos repositórios externos.
     pub codename: String,
+    /// Versão numérica declarada pelo os-release; testing também pode ter número.
+    pub version_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Fedora,
     Debian,
-    Arch,
     Atomic,
     Unknown,
 }
 
-/// ID / ID_LIKE do os-release → família de pacotes. É a fonte PRIMÁRIA: o
-/// binário do gerenciador só serve de reserva, para não dar falso positivo num
-/// container com vários gerenciadores instalados juntos.
+/// IDs explicitamente suportados → backend de pacotes. Não usa ID_LIKE nem
+/// presença de binários como atalho para declarar uma distro derivada compatível.
 fn family_of(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "bazzite" | "nobara" => "fedora",
-        "debian" | "ubuntu" | "linuxmint" | "pop" | "elementary" | "zorin" | "kali" => "debian",
-        "arch" | "archlinux" | "manjaro" | "endeavouros" | "cachyos" | "steamos" | "garuda"
-        | "artix" | "archarm" | "blendos" | "manjaro-arm" => "arch",
-        "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "sles" => "suse",
+    Some(match id.trim().to_ascii_lowercase().as_str() {
+        "fedora" => "fedora",
+        "debian" | "ubuntu" | "linuxmint" => "debian",
         _ => return None,
     })
 }
@@ -131,14 +128,33 @@ impl Distro {
             pretty,
             atomic,
             codename,
+            version_id: get("VERSION_ID"),
         }
     }
 
-    /// Debian estável ou antigo-estável (os que têm `<codinome>-backports`): bookworm e trixie.
-    /// Não vale para testing/sid nem para derivadas (Kali, Mint...), que usam outro esquema.
+    /// Identifica apenas releases estáveis do Debian explicitamente suportadas.
+    ///
+    /// `VERSION_ID` sozinho não distingue stable de testing: o Debian Forky 14
+    /// já declara uma versão numérica enquanto continua em testing. A allowlist
+    /// por codinome falha fechado; quando uma nova versão virar stable, seu par
+    /// (codinome, versão) deve ser adicionado aqui.
     pub fn is_debian_stable(&self) -> bool {
-        self.id.eq_ignore_ascii_case("debian")
-            && matches!(self.codename.as_str(), "bookworm" | "trixie")
+        const SUPPORTED_STABLE_RELEASES: [(&str, u32); 1] = [("trixie", 13)];
+
+        if !self.id.eq_ignore_ascii_case("debian") {
+            return false;
+        }
+        let Some(major) = self
+            .version_id
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        SUPPORTED_STABLE_RELEASES.iter().any(|(codename, version)| {
+            self.codename.eq_ignore_ascii_case(codename) && major == *version
+        })
     }
 
     pub fn detect() -> Self {
@@ -151,35 +167,19 @@ impl Distro {
         Self::from_os_release(&raw, std::path::Path::new("/run/ostree-booted").exists())
     }
 
-    /// Família pelo os-release; só cai no binário presente quando o os-release
-    /// não bate com nada conhecido.
-    pub fn family(&self, has_binary: impl Fn(&str) -> bool) -> &'static str {
-        for candidate in std::iter::once(&self.id).chain(self.like.iter()) {
-            if let Some(family) = family_of(candidate.trim().to_lowercase().as_str()) {
-                return family;
-            }
-        }
-        for (binary, family) in [
-            ("dnf", "fedora"),
-            ("apt-get", "debian"),
-            ("pacman", "arch"),
-            ("zypper", "suse"),
-        ] {
-            if has_binary(binary) {
-                return family;
-            }
-        }
-        "unknown"
+    /// Família suportada pelo Frank Core. A identificação é deliberadamente
+    /// restrita a Fedora, Debian, Ubuntu e Linux Mint.
+    pub fn family(&self) -> &'static str {
+        family_of(&self.id).unwrap_or("unknown")
     }
 
-    pub fn backend(&self, has_binary: impl Fn(&str) -> bool) -> Backend {
+    pub fn backend(&self) -> Backend {
         if self.atomic {
             return Backend::Atomic;
         }
-        match self.family(has_binary) {
+        match self.family() {
             "fedora" => Backend::Fedora,
             "debian" => Backend::Debian,
-            "arch" => Backend::Arch,
             _ => Backend::Unknown,
         }
     }
@@ -198,80 +198,75 @@ mod tests {
     fn d(raw: &str) -> Distro {
         Distro::from_os_release(raw, false)
     }
-    fn none(_: &str) -> bool {
-        false
-    }
-
     #[test]
-    fn fedora_ubuntu_arch() {
+    fn fedora_ubuntu_e_fora_do_escopo() {
         assert_eq!(
-            d("ID=fedora\nPRETTY_NAME=\"Fedora Linux 45\"").backend(none),
+            d("ID=fedora\nPRETTY_NAME=\"Fedora Linux 45\"").backend(),
             Backend::Fedora
         );
         assert_eq!(
-            d("ID=ubuntu\nID_LIKE=debian\nVERSION_CODENAME=noble").backend(none),
+            d("ID=ubuntu\nID_LIKE=debian\nVERSION_CODENAME=noble").backend(),
             Backend::Debian
         );
-        assert_eq!(d("ID=cachyos\nID_LIKE=arch").backend(none), Backend::Arch);
-        assert_eq!(d("ID=steamos").backend(none), Backend::Arch);
+        assert_eq!(d("ID=cachyos\nID_LIKE=arch").backend(), Backend::Unknown);
+        assert_eq!(d("ID=steamos").backend(), Backend::Unknown);
     }
 
     #[test]
-    fn derivadas_pelo_id_like() {
+    fn linux_mint_pelo_id() {
         assert_eq!(
-            d("ID=linuxmint\nID_LIKE=\"ubuntu debian\"").backend(none),
+            d("ID=linuxmint\nID_LIKE=\"ubuntu debian\"").backend(),
             Backend::Debian
         );
         assert_eq!(
-            d("ID=nobara\nID_LIKE=\"rhel centos fedora\"").backend(none),
-            Backend::Fedora
+            d("ID=nobara\nID_LIKE=\"rhel centos fedora\"").backend(),
+            Backend::Unknown
         );
     }
 
     #[test]
     fn maiusculas_e_comentario_inline() {
-        assert_eq!(
-            d("ID=\"Fedora\"").backend(|b| b == "apt-get"),
-            Backend::Fedora
-        );
-        assert_eq!(
-            d("ID=fedora # x").backend(|b| b == "apt-get"),
-            Backend::Fedora
-        );
+        assert_eq!(d("ID=\"Fedora\"").backend(), Backend::Fedora);
+        assert_eq!(d("ID=fedora # x").backend(), Backend::Fedora);
     }
 
     #[test]
-    fn debian_estavel_so_com_backports() {
-        assert!(d("ID=debian\nVERSION_CODENAME=trixie").is_debian_stable());
-        assert!(d("ID=debian\nVERSION_CODENAME=bookworm").is_debian_stable());
+    fn debian_estavel_numerado_so_com_backports() {
+        assert!(d("ID=debian\nVERSION_ID=13\nVERSION_CODENAME=trixie").is_debian_stable());
+        assert!(!d("ID=debian\nVERSION_ID=12\nVERSION_CODENAME=bookworm").is_debian_stable());
+        assert!(
+            !d("ID=debian\nVERSION_ID=14\nVERSION_CODENAME=forky").is_debian_stable(),
+            "Forky 14 continua em testing e não pode habilitar backports de stable"
+        );
+        assert!(!d("ID=debian\nVERSION_ID=14\nVERSION_CODENAME=sid").is_debian_stable());
+        assert!(!d("ID=debian\nVERSION_ID=14\nVERSION_CODENAME=trixie").is_debian_stable());
         assert!(
             !d("ID=debian\nVERSION_CODENAME=forky").is_debian_stable(),
-            "testing não tem backports"
+            "codinome testing não habilita backports"
         );
         assert!(
-            !d("ID=debian").is_debian_stable(),
-            "sem codinome não dá para saber"
+            !d("ID=debian\nVERSION_CODENAME=sid").is_debian_stable(),
+            "sid não é uma versão estável"
         );
-        assert!(!d("ID=ubuntu\nVERSION_CODENAME=noble").is_debian_stable());
-        assert!(!d("ID=kali\nID_LIKE=debian\nVERSION_CODENAME=trixie").is_debian_stable());
+        assert!(!d("ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble").is_debian_stable());
+        assert!(
+            !d("ID=kali\nID_LIKE=debian\nVERSION_ID=2026.1\nVERSION_CODENAME=trixie")
+                .is_debian_stable()
+        );
     }
 
     #[test]
     fn imutavel_ganha_de_tudo() {
         assert_eq!(
-            Distro::from_os_release("ID=fedora", true).backend(none),
+            Distro::from_os_release("ID=fedora", true).backend(),
             Backend::Atomic
         );
     }
 
     #[test]
-    fn desconhecida_cai_no_binario_e_depois_em_unknown() {
-        assert_eq!(d("ID=algo").backend(|b| b == "pacman"), Backend::Arch);
-        assert_eq!(d("ID=algo").backend(none), Backend::Unknown);
-        assert_eq!(
-            d("ID=opensuse-tumbleweed").backend(|b| b == "dnf"),
-            Backend::Unknown
-        );
+    fn distro_fora_do_escopo_permanece_unknown() {
+        assert_eq!(d("ID=algo").backend(), Backend::Unknown);
+        assert_eq!(d("ID=opensuse-tumbleweed").backend(), Backend::Unknown);
     }
 
     #[test]
@@ -289,7 +284,10 @@ mod tests {
             d("ID=linuxmint\nVERSION_CODENAME=faye\nDEBIAN_CODENAME=bookworm").codename,
             "bookworm"
         );
-        assert_eq!(d("ID=debian\nVERSION_CODENAME=trixie").codename, "trixie");
+        assert_eq!(
+            d("ID=debian\nVERSION_ID=13\nVERSION_CODENAME=trixie").codename,
+            "trixie"
+        );
     }
 
     #[test]
@@ -305,5 +303,20 @@ mod tests {
         assert_eq!(m["PRETTY_NAME"], "Fedora #45");
         assert_eq!(m["NAME"], "Bob's \"OS\"");
         assert_eq!(m["SINGLE"], "A #B");
+    }
+
+    #[test]
+    fn somente_distros_do_escopo_sao_reconhecidas() {
+        for (id, expected) in [
+            ("fedora", Backend::Fedora),
+            ("debian", Backend::Debian),
+            ("ubuntu", Backend::Debian),
+            ("linuxmint", Backend::Debian),
+            ("pop", Backend::Unknown),
+            ("arch", Backend::Unknown),
+            ("opensuse-tumbleweed", Backend::Unknown),
+        ] {
+            assert_eq!(d(&format!("ID={id}")).backend(), expected, "{id}");
+        }
     }
 }

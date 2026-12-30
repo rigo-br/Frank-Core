@@ -10,18 +10,18 @@
     <p>
       Frank Core é o módulo de gerenciamento de kernels do ecossistema FrankOS.
       Ele lista os kernels instalados, mostra o kernel em execução e o padrão do
-      bootloader, procura e instala atualizações, e permite instalar kernels
+      bootloader, procura atualizações, permite baixar seus pacotes e instalar kernels
       alternativos.
     </p>
     <p>
-      A remoção normal verifica o kernel em execução, o padrão do bootloader,
-      os kernels de reserva e os metapacotes. Quando uma verificação bloqueia a
-      operação, o administrador pode optar por uma remoção forçada após aviso e
-      confirmação explícita, assumindo os riscos correspondentes.
+      A remoção verifica o kernel em execução, o padrão do bootloader, os
+      kernels de reserva e os metapacotes. Quando não é possível confirmar a
+      segurança, a operação é bloqueada; não há opção para contornar essa proteção.
     </p>
     <p>
-      Funciona em Fedora, Debian/Ubuntu e Arch (e derivadas). Em sistemas
-      imutáveis o app explica por que não se aplica.
+      O escopo de compatibilidade é Fedora, Debian, Ubuntu e Linux Mint,
+      com GNOME, KDE Plasma e Cinnamon. A interface GTK 4 + libadwaita é
+      compartilhada entre os ambientes gráficos.
     </p>
   </description>
 
@@ -37,6 +37,108 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="27.3.8" date="2026-12-30">
+      <description><p>Corrige a formatação do código.</p></description>
+    </release>
+    <release version="27.3.7" date="2026-12-30">
+      <description><p>Melhora a recuperação das dependências de build RPM, protege pacotes anteriores contra falhas de empacotamento, valida a versão do binário DEB e corrige a precedência da detecção XDG de desktop.</p></description>
+    </release>
+    <release version="27.3.6" date="2026-12-30">
+      <description><p>Bloqueia a instalação de kernels x86-64-v3 em processadores sem suporte e corrige a formatação do código.</p></description>
+    </release>
+    <release version="27.3.5" date="2026-12-30">
+      <description><p>Corrige a detecção e instalação das dependências de compilação RPM no Fedora e documenta o plugin COPR necessário aos kernels alternativos.</p></description>
+    </release>
+    <release version="27.3.4" date="2026-12-30">
+      <description><p>Detecta a ausência do rpm-build e oferece instalá-lo antes da compilação do RPM.</p></description>
+    </release>
+    <release version="27.3.3" date="2026-12-30">
+      <description>
+        <p>Corrige a seleção do repositório Liquorix para Ubuntu e Linux Mint, mantendo o repositório Debian para Debian. Melhora a mensagem de dependência ausente no build RPM.</p>
+      </description>
+    </release>
+    <release version="27.3.2" date="2026-12-29">
+      <description>
+        <p>Impede downloads duplicados de atualizações durante operações privilegiadas, melhora o estado dos botões e corrige documentação e registros históricos do empacotamento.</p>
+      </description>
+    </release>
+    <release version="27.3.1" date="2026-12-29">
+      <description>
+        <p>Corrige erros de compilação na página de atualizações e nos diálogos de confirmação após a modularização. Remove imports não utilizados.</p>
+      </description>
+    </release>
+    <release version="27.3.0" date="2026-12-29">
+      <description>
+        <p>Organiza a lógica em módulos, corrige a classificação Debian stable/testing e separa as páginas e diagnósticos da interface. O gerador de traduções agora verifica recursivamente os módulos em src/.</p>
+      </description>
+    </release>
+    <release version="27.2.9" date="2026-12-29">
+      <description>
+        <p>Remove o backend Arch e seus comandos pacman, parsers de kernels, leitura de bootloaders e detecção de fontes AUR. Simplifica a consulta e o download de atualizações para as distribuições suportadas.</p>
+      </description>
+    </release>
+    <release version="27.2.8" date="2026-12-29">
+      <description>
+        <p>Remove capacidades e parâmetros sem uso, renomeia a constante compartilhada de keyrings APT e simplifica referências redundantes no código.</p>
+      </description>
+    </release>
+    <release version="27.2.7" date="2026-12-29">
+      <description>
+        <p>Corrige a identificação de kernels Debian e do kernel padrão no GRUB, alinha o teste da consulta Fedora e melhora a consistência do estado assíncrono e dos controles da interface.</p>
+      </description>
+    </release>
+    <release version="27.2.6" date="2026-12-29">
+      <description>
+        <p>Endurece a leitura do kernel padrão Debian, exclui pacotes dbgsym do inventário, inclui kernels unsigned na busca APT e melhora a seleção exata de entradas do GRUB.</p>
+      </description>
+    </release>
+    <release version="27.2.5" date="2026-12-29">
+      <description>
+        <p>Endurece a detecção de GNOME, KDE Plasma e Cinnamon, declara dependências explícitas do RPM e otimiza o perfil de compilação release.</p>
+      </description>
+    </release>
+    <release version="27.2.4" date="2026-12-29">
+      <description>
+        <p>Restringe a detecção de distribuições suportadas a Fedora, Debian, Ubuntu e Linux Mint. Adiciona identificação de GNOME, KDE Plasma e Cinnamon e alinha os scripts de build, a documentação e a CI ao escopo do projeto.</p>
+      </description>
+    </release>
+    <release version="27.2.3" date="2026-12-29">
+      <description>
+        <p>Corrige um erro de compilação na seleção de pacotes RPM e evita que os scripts de build iniciem um terminal separado quando abertos pelo gerenciador de arquivos.</p>
+      </description>
+    </release>
+    <release version="27.2.2" date="2026-12-29">
+      <description>
+        <p>Corrige a detecção do executável auxiliar do GDK Pixbuf em instalações Debian multiarch e melhora o fluxo de geração do AppImage.</p>
+      </description>
+    </release>
+    <release version="27.2.1" date="2026-12-29">
+      <description>
+        <p>Melhora o diagnóstico de falhas de compilação, salva logs e mantém o terminal interativo aberto em caso de erro. Os scripts de build reutilizam o terminal atual.</p>
+      </description>
+    </release>
+    <release version="27.2.0" date="2026-12-29">
+      <description>
+        <p>Endurece a remoção de kernels no Fedora com identidade NEVRA exata, valida inventários completos e confere efeitos colaterais da transação. Falhas de consulta e saídas truncadas bloqueiam decisões destrutivas.</p>
+        <p>Remove a opção de remoção forçada, limita a saída capturada, bloqueia novas ações após interrupção de uma transação e fixa SHA-256 das ferramentas e do runtime do AppImage.</p>
+      </description>
+    </release>
+    <release version="27.1.9" date="2026-12-29">
+      <description>
+        <p>Corrige a formatação dos testes Rust em src/distro.rs; não altera o comportamento funcional.</p>
+      </description>
+    </release>
+    <release version="27.1.8" date="2026-12-29">
+      <description>
+        <p>Corrige requisitos de build, seleção de kernels em submenus do GRUB e empacotamento.</p>
+        <p>Adiciona empacotamento DEB nativo, melhora a montagem do AppImage e atualiza o suporte de distribuição para Debian 13 e versões posteriores.</p>
+      </description>
+    </release>
+    <release version="27.1.7" date="2026-12-29">
+      <description>
+        <p>Adiciona empacotamento DEB nativo, melhora a montagem do AppImage e atualiza o suporte de distribuição para Debian 13 e versões posteriores.</p>
+      </description>
+    </release>
     <release version="27.1.6" date="2026-12-21">
       <description>
         <p>Classifica bloqueios de segurança por tipo, corrige a apresentação da remoção forçada e alinha a documentação à política de decisão do administrador.</p>
